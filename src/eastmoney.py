@@ -20,7 +20,13 @@ import requests
 
 log = logging.getLogger(__name__)
 
-DATACENTER = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+# 数据中心主备域名：两者返回同一套报表数据。主域偶发抖动时切备用，
+# 避免整天没有报告（两个域名均实测可用，响应完全一致）。
+DATACENTER_HOSTS = (
+    "https://datacenter-web.eastmoney.com/api/data/v1/get",
+    "https://datacenter.eastmoney.com/api/data/v1/get",
+)
+DATACENTER = DATACENTER_HOSTS[0]  # 保留旧符号，兼容外部引用
 PUSH2 = "https://push2.eastmoney.com/api/qt/ulist.np/get"
 ZT_POOL = "https://push2ex.eastmoney.com/getTopicZTPool"
 F10 = "https://emweb.securities.eastmoney.com/PC_HSF10/CompanySurvey/PageAjax"
@@ -54,9 +60,23 @@ def _request(url: str, params: dict, tries: int = 5, timeout: int = 25) -> dict 
     return None
 
 
+def _request_any(urls: tuple[str, ...], params: dict, tries: int = 3,
+                 timeout: int = 25) -> dict | None:
+    """依次尝试等价端点，任一拿到响应即返回；全失败才返回 None。
+
+    只在网络/HTTP 层失败时换端点（_request 返回 None）。业务层 success=False
+    是两个域名都会返回的同一种错误，换端点没有意义。
+    """
+    for url in urls:
+        data = _request(url, params, tries=tries, timeout=timeout)
+        if data is not None:
+            return data
+    return None
+
+
 def _datacenter(report: str, flt: str, sort: str = "", sort_type: str = "-1",
                 page_size: int = 500, max_pages: int = 40) -> list[dict]:
-    """分页拉取某个报表的全部数据。"""
+    """分页拉取某个报表的全部数据（主域失败自动切备用域）。"""
     rows: list[dict] = []
     page = 1
     while page <= max_pages:
@@ -72,7 +92,7 @@ def _datacenter(report: str, flt: str, sort: str = "", sort_type: str = "-1",
         if sort:
             params["sortColumns"] = sort
             params["sortTypes"] = sort_type
-        data = _request(DATACENTER, params)
+        data = _request_any(DATACENTER_HOSTS, params)
         if not data or not data.get("success"):
             if page == 1:
                 log.error("报表 %s 查询失败: %s", report, (data or {}).get("message"))

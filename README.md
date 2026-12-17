@@ -133,7 +133,9 @@ Windows PowerShell 用 `$env:FEISHU_WEBHOOK="..."`。
 - 池子会自己清理：单日小额的留 10 个交易日，反复上榜的留 60 天，大额的留 120 天，上限 500 条
 - 同一天重复运行是幂等的（金额按日期覆盖写入），Worker 和 cron 各触发一次也不会翻倍
 
-跑 `python tools/audit_seats.py` 会把候选连同**可直接粘贴的规则骨架**打出来：
+跑 `python tools/audit_seats.py` 会把候选连同**可直接粘贴的规则骨架**打出来。
+它和报告口径一致，会自动跳过已经写进别名库的席位，只列真正待处理的；
+把骨架加进 `youzi_seats.json` 后，下次跑就不会再出现这条：
 
 ```json
 {
@@ -177,7 +179,9 @@ Windows PowerShell 用 `$env:FEISHU_WEBHOOK="..."`。
 先看 Actions 运行日志。`未配置 FEISHU_WEBHOOK` 说明 Secret 没生效；`飞书返回错误 code=19021` 是签名校验失败，检查 `FEISHU_SECRET`；`code=19024` 是关键词不匹配，去机器人设置里把关键词限制去掉。
 
 **接口抓不到数据？**
-东财接口偶尔抖动，脚本自带重试和退避。连续失败时手动 Run workflow 重跑一次即可。
+东财接口偶尔抖动，脚本自带指数退避重试；主域名 `datacenter-web` 连续失败时会自动切到备用域名
+`datacenter.eastmoney.com`（日志里能看到 `请求失败` 后继续拉到数据，属正常切换，不用紧张）。
+两个域名都连续失败、或当天龙虎榜确实还没披露，才需要手动 Run workflow 重跑一次。
 
 **想改推送时间？**
 改 `.github/workflows/youzi-daily.yml` 里的 cron，**同时**改 `BIGApush/cloudflare/worker.js` 的 `PLAN`

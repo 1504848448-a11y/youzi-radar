@@ -66,6 +66,21 @@ def load_rules() -> list[dict]:
     return raw.get("rules", [])
 
 
+def reload_rules() -> None:
+    """清理规则与识别缓存。
+
+    运行期改写 youzi_seats.json 后（如 tools 里的席位维护脚本、或同一进程内
+    连续处理多个交易日且中途更新了别名库），必须调用它，否则 identify 的
+    缓存会继续返回旧规则的结果。CLI 每次运行是独立进程，通常无需手动调用。
+    """
+    identify.cache_clear()
+    load_rules.cache_clear()
+
+
+# 席位全名重复率很高（机构专用、拉萨、同一营业部多只票），而每次识别都要
+# 线性扫整个规则表。缓存按名字记忆结果：单日数千条席位明细从 O(N×规则数)
+# 降到近似 O(唯一名字数)。maxsize 设为 5000，覆盖完整龙虎榜的规模且可控内存。
+@lru_cache(maxsize=5000)
 def identify(seat_name: str) -> dict:
     """识别席位，返回 alias / tier / tags / matched。未命中时 alias 为简称。"""
     name = seat_name or ""
@@ -79,11 +94,13 @@ def identify(seat_name: str) -> dict:
         return {
             "alias": rule["alias"],
             "tier": rule.get("tier", "other"),
-            "tags": rule.get("tags") or [],
+            # tuple 而非 list：缓存值被多处共享，调用方若误改 tags 不应污染
+            # 其他席位；下游只做遍历/展示，tuple 完全兼容。
+            "tags": tuple(rule.get("tags") or []),
             "rule_id": rule.get("id"),
             "matched": True,
         }
-    return {"alias": _short(name), "tier": "other", "tags": [], "rule_id": None, "matched": False}
+    return {"alias": _short(name), "tier": "other", "tags": (), "rule_id": None, "matched": False}
 
 
 def is_youzi(info: dict) -> bool:

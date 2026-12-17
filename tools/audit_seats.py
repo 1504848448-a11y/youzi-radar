@@ -33,11 +33,16 @@ def main(td="2026-11-20"):
     # 观察池里已累积多日、金额达门槛的，才是真正值得写规则的对象——
     # 单日金额榜里排在前面的大多只是偶尔上榜的普通营业部
     pool = watchlist.load()
+    # 与渲染层口径一致：已收进别名库的席位不再算「待处理候选」。
+    # 否则刚入库的席位会一直挂在审计结果里，看起来像还没处理。
+    known = watchlist._known_aliases()
     cands = sorted(
-        [(k, v) for k, v in (pool.get("seats") or {}).items() if v.get("candidate")],
+        [(k, v) for k, v in (pool.get("seats") or {}).items()
+         if v.get("candidate") and k not in known],
         key=lambda kv: -kv[1].get("net_total", 0),
     )
-    print(f"\n--- 观察池候选 {len(cands)} 家（池内共 {len(pool.get('seats') or {})} 家）---")
+    print(f"\n--- 待处理候选 {len(cands)} 家（池内共 {len(pool.get('seats') or {})} 家，"
+          f"已入库 {len(known)} 个别名）---")
     if not cands:
         print("  暂无。观察池需要累积至少 %s 个交易日才出候选。" % watchlist.CAND_DAYS)
     for k, v in cands[:12]:
