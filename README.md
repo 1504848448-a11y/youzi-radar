@@ -205,6 +205,7 @@ youzi-radar/
 │   ├── analyze.py      分析引擎（聚合、榜单、连续性）
 │   ├── render.py       Markdown + 飞书卡片
 │   ├── feishu.py       推送（含签名、多群、超限裁切）
+│   ├── ledger.py       推送台账（同一交易日只推一次，防重复）
 │   └── main.py         主流程
 ├── data/
 │   ├── youzi_seats.json      席位别名库（唯一需要人工维护）
