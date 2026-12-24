@@ -10,8 +10,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 HISTORY_DIR = ROOT / "history"
 
-BLOCKS = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
-
 
 def fmt(val):
     if val is None:
@@ -68,66 +66,52 @@ def extract_stocks(obj):
     return res
 
 
-def trend_tag(vals):
-    last = vals[-1]
-    streak = 0
-    sign = 1 if last > 0 else (-1 if last < 0 else 0)
-    if sign != 0:
-        for v in reversed(vals):
-            if (sign > 0 and v > 0) or (sign < 0 and v < 0):
-                streak += 1
-            else:
-                break
-    total = sum(vals)
-    prev_total = sum(vals[:-1])
-    if all(v > 0 for v in vals):
-        return "7日全流入"
-    if all(v < 0 for v in vals):
-        return "7日全流出"
-    if streak >= 3:
-        return f"连续{streak}日" + ("流入" if sign > 0 else "流出")
-    if prev_total > 0 and last < 0:
+def trend_tag(vals_raw):
+    valid = [v for v in vals_raw if v is not None]
+    n = len(valid)
+    if n == 0:
+        return "无上榜"
+    total = sum(valid)
+    today = vals_raw[-1]
+    prev_sum = sum(v for v in vals_raw[:-1] if v is not None)
+
+    if all(v > 0 for v in valid):
+        if n == 1:
+            return "单日流入"
+        return f"上榜{n}次·全流入"
+    if all(v < 0 for v in valid):
+        if n == 1:
+            return "单日流出"
+        return f"上榜{n}次·全流出"
+    if today is None:
+        return "今日未上榜"
+    if prev_sum > 0 and today < 0:
         return "累计流入·今日转流出"
-    if prev_total < 0 and last > 0:
+    if prev_sum < 0 and today > 0:
         return "累计流出·今日转流入"
-    if total > 0 and last < 0:
+    if total > 0 and today < 0:
         return "流入转分歧"
-    if total < 0 and last > 0:
+    if total < 0 and today > 0:
         return "流出转回流"
-    return "多空震荡"
-
-
-def mini_chart(vals):
-    max_abs = max([abs(v) for v in vals if v is not None] + [1.0])
-    parts = []
-    for v in vals:
-        if v is None:
-            parts.append("⬜▁")
-        elif v > 0:
-            idx = min(7, max(0, int(round(abs(v) / max_abs * 7))))
-            parts.append("🟥" + BLOCKS[idx])
-        elif v < 0:
-            idx = min(7, max(0, int(round(abs(v) / max_abs * 7))))
-            parts.append("🟩" + BLOCKS[idx])
-        else:
-            parts.append("⬜▁")
-    return " ".join(parts)
+    return "多空交替"
 
 
 def render_stock(idx, item, dates):
-    chart = mini_chart(item["vals_raw"])
-    amounts = []
+    parts = []
     for d, v in zip(dates, item["vals_raw"]):
         short_d = d[5:] if len(d) >= 5 else d
         if v is None:
-            amounts.append(f"{short_d} —")
+            parts.append(f"{short_d} —")
+        elif v > 0:
+            parts.append(f"{short_d} 🔴{fmt(v)}")
+        elif v < 0:
+            parts.append(f"{short_d} 🟢{fmt(v)}")
         else:
-            amounts.append(f"{short_d} {fmt(v)}")
+            parts.append(f"{short_d} 0")
     return (
         f"**{idx}. {item['name']}**｜7日累计 {fmt(item['total'])}｜"
         f"{item['in_days']}入{item['out_days']}出｜{item['tag']}\n"
-        f"图：{chart}\n"
-        f"额：{' ｜ '.join(amounts)}"
+        f"{' ｜ '.join(parts)}"
     )
 
 
@@ -196,7 +180,7 @@ def main():
             "total": total_net,
             "in_days": sum(1 for v in vals if v > 0),
             "out_days": sum(1 for v in vals if v < 0),
-            "tag": trend_tag(vals),
+            "tag": trend_tag(vals_raw),
         })
 
     inflow = sorted(
@@ -225,12 +209,11 @@ def main():
     turn_in = turn_in[:4]
 
     elements = []
-
     elements.append({
         "tag": "markdown",
         "content": (
             f"**统计区间**：{dates[0]} ~ {dates[-1]}（共{len(dates)}个交易日）\n"
-            "图例：🟥净流入 / 🟩净流出，柱高=当日金额大小；⬜=未上榜。"
+            "说明：🔴=龙虎榜净流入，🟢=净流出，`—`=当日未上榜。累计为已上榜日合计。"
         ),
     })
 
