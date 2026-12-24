@@ -1,0 +1,12 @@
+{
+  "market_cap_range": [50, 200],
+  "pct_chg_range": [3, 5],
+  "turnover_range": [5, 10],
+  "min_volume_ratio": 1.0,
+  "require_ma_bullish": true,
+  "min_board_net_inflow": 30000000,
+  "top_boards": 5,
+  "max_candidates": 25,
+  "watchlist_size": 8,
+  "ai_style": "稳健复盘，只基于给定数据分析，禁止编造数据；输出简洁，适合手机阅读"
+}
