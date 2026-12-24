@@ -1,0 +1,23 @@
+name: 游资近7日对比日报
+
+on:
+  schedule:
+    - cron: "40 11 * * 1-5"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  push-7day:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: 生成并推送近7日对比
+        env:
+          FEISHU_WEBHOOK_7D: ${{ secrets.FEISHU_WEBHOOK_7D }}
+          FEISHU_SECRET_7D: ${{ secrets.FEISHU_SECRET_7D }}
+        run: python tools/push_7day.py
