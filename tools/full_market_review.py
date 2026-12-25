@@ -1,6 +1,7 @@
 import os
 import json
 import time
+import random
 import hmac
 import hashlib
 import base64
@@ -10,11 +11,19 @@ from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
 ROOT = Path(__file__).resolve().parent.parent
-CONFIG_PATH = ROOT / "config" / "review_config.json"
-HISTORY_DIR = ROOT / "history"
+FULL_CONFIG_PATH = ROOT / "config" / "review_config.json"
+BREAKOUT_CONFIG_PATH = ROOT / "config" / "breakout_config.json"
 
-DEFAULT_CONFIG = {
-    "market_cap_range": [20, 500],
+HOSTS = [
+    "https://push2.eastmoney.com",
+    "https://82.push2.eastmoney.com",
+    "https://push2delay.eastmoney.com",
+]
+UT = "b2884a393a59ad64002292a3e90d46a5"
+KLINE_UT = "fa5fd1943c7b386f172d6893dbfba10b"
+
+DEFAULT_FULL = {
+    "float_cap_range": [20, 500],
     "pct_chg_range": [-3, 10],
     "turnover_range": [1, 25],
     "min_volume_ratio": 0.5,
@@ -23,16 +32,28 @@ DEFAULT_CONFIG = {
     "top_boards": 5,
     "max_candidates": 25,
     "watchlist_size": 8,
-    "ai_style": "稳健复盘，只基于给定数据分析，禁止编造数据；输出简洁，适合手机阅读",
+    "ai_style": "稳健复盘，只基于给定数据分析，禁止编造；不依赖龙虎榜",
 }
 
-HOSTS = [
-    "https://push2.eastmoney.com",
-    "https://82.push2.eastmoney.com",
-    "https://push2delay.eastmoney.com",
-]
-
-UT = "fa5fd1943c7b386f172d6893dbfba10b"
+DEFAULT_BREAKOUT = {
+    "float_cap_range": [20, 500],
+    "pct_chg_range": [1.0, 9.5],
+    "turnover_range": [1.0, 25],
+    "min_volume_ratio": 0.7,
+    "main_net_min": 5000000,
+    "main_ratio_min": 1.0,
+    "flat_days": 12,
+    "flat_amp_max": 0.15,
+    "prior_rise_min": 0.08,
+    "prior_drop_min": 0.05,
+    "breakout_ratio": 0.99,
+    "vol_expand_min": 1.1,
+    "top_boards": 5,
+    "max_kline_check": 120,
+    "max_candidates": 20,
+    "watchlist_size": 8,
+    "ai_style": "稳健复盘，只基于给定数据分析，禁止编造；重点解释前期涨跌、横盘整理、放量突破和主力净流入，不依赖龙虎榜",
+}
 
 
 def sf(v, default=0.0):
@@ -55,115 +76,53 @@ def fmt(val):
 
 
 def http_get_json(url, timeout=15):
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)",
-            "Referer": "https://quote.eastmoney.com/",
-        },
-    )
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Accept": "application/json,text/plain,*/*",
+        "Referer": "https://quote.eastmoney.com/",
+        "Connection": "close",
+    }
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", errors="ignore"))
 
 
-def eastmoney_clist(params):
-    last_err = None
+def fetch_clist(params, retries=3):
     for host in HOSTS:
-        try:
-            url = host + "/api/qt/clist/get?" + urllib.parse.urlencode(params)
-            data = http_get_json(url)
-            diff = (data.get("data") or {}).get("diff") or []
-            if isinstance(diff, dict):
-                diff = list(diff.values())
-            if diff:
-                return diff
-        except Exception as e:
-            last_err = e
-            time.sleep(0.3)
-    if last_err:
-        print("东财接口失败:", last_err)
+        for attempt in range(retries):
+            try:
+                time.sleep(random.uniform(0.4, 1.0))
+                url = host + "/api/qt/clist/get?" + urllib.parse.urlencode(params)
+                data = http_get_json(url)
+                diff = (data.get("data") or {}).get("diff") or []
+                if isinstance(diff, dict):
+                    diff = list(diff.values())
+                if diff:
+                    return diff
+            except Exception as e:
+                print(f"接口失败 {host} 第{attempt+1}次: {e}")
+                time.sleep(1.5 * (attempt + 1))
     return []
 
 
-def load_config():
-    cfg = dict(DEFAULT_CONFIG)
-    if CONFIG_PATH.exists():
+def load_cfg(path, default):
+    cfg = dict(default)
+    if path.exists():
         try:
-            loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            loaded = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
                 cfg.update(loaded)
         except Exception as e:
-            print("配置读取失败，使用默认配置:", e)
+            print("配置读取失败:", e)
     return cfg
 
 
-def fetch_boards(sector_type, min_net, top_n):
-    fs = "m:90+t:2" if sector_type == "industry" else "m:90+t:3"
-    params = {
-        "pn": 1,
-        "pz": 50,
-        "po": 1,
-        "np": 1,
-        "fltt": 2,
-        "invt": 2,
-        "ut": UT,
-        "fid": "f62",
-        "fs": fs,
-        "fields": "f12,f14,f3,f62,f184,f128,f136",
-    }
-    diff = eastmoney_clist(params)
-    result = []
-    for x in diff:
-        net = sf(x.get("f62"))
-        if net < min_net:
-            continue
-        result.append({
-            "name": str(x.get("f14") or ""),
-            "code": str(x.get("f12") or ""),
-            "pct": sf(x.get("f3")),
-            "net": net,
-            "leader": str(x.get("f128") or ""),
-            "type": "行业" if sector_type == "industry" else "概念",
-        })
-    result.sort(key=lambda x: x["net"], reverse=True)
-    print(f"板块[{sector_type}] 原始{len(diff)} 达标{len(result)}")
-    return result[:top_n]
-
-
-def fetch_active_stocks(pages=3, page_size=300):
-    all_items = []
-    fs = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23"
-    fields = "f12,f14,f2,f3,f6,f8,f10,f20,f21,f100"
-    for pn in range(1, pages + 1):
+def fetch_boards(top_n, min_net=10000000):
+    rows = []
+    for sector_type, fs in (("industry", "m:90+t:2"), ("concept", "m:90+t:3")):
         params = {
-            "pn": pn,
-            "pz": page_size,
-            "po": 1,
-            "np": 1,
-            "fltt": 2,
-            "invt": 2,
-            "ut": UT,
-            "fid": "f6",
-            "fs": fs,
-            "fields": fields,
-        }
-        diff = eastmoney_clist(params)
-        if not diff:
-            break
-        all_items.extend(diff)
-        time.sleep(0.2)
-    print(f"个股行情原始抓取 {len(all_items)} 只")
-    return all_items
-
-
-def fetch_moneyflow_map(pages=3, page_size=300):
-    mp = {}
-    fs = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23"
-    fields = "f12,f14,f62,f184"
-    for pn in range(1, pages + 1):
-        params = {
-            "pn": pn,
-            "pz": page_size,
+            "pn": 1,
+            "pz": 40,
             "po": 1,
             "np": 1,
             "fltt": 2,
@@ -171,22 +130,71 @@ def fetch_moneyflow_map(pages=3, page_size=300):
             "ut": UT,
             "fid": "f62",
             "fs": fs,
-            "fields": fields,
+            "fields": "f12,f14,f3,f62,f128",
         }
-        diff = eastmoney_clist(params)
-        if not diff:
-            break
+        diff = fetch_clist(params)
         for x in diff:
-            code = str(x.get("f12") or "").strip()
-            if not code:
+            net = sf(x.get("f62"))
+            if net < min_net:
                 continue
-            mp[code] = {
-                "net": sf(x.get("f62")),
-                "ratio": sf(x.get("f184")),
-            }
-        time.sleep(0.2)
-    print(f"资金流映射抓取 {len(mp)} 只")
-    return mp
+            rows.append({
+                "name": str(x.get("f14") or ""),
+                "code": str(x.get("f12") or ""),
+                "pct": sf(x.get("f3")),
+                "net": net,
+                "leader": str(x.get("f128") or ""),
+                "type": "行业" if sector_type == "industry" else "概念",
+            })
+    rows.sort(key=lambda x: x["net"], reverse=True)
+    return rows[:top_n]
+
+
+def fetch_market_stocks():
+    pool = {}
+    base_fs = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23"
+    fields = "f12,f14,f2,f3,f6,f8,f10,f20,f21,f62,f100,f184"
+
+    # 按成交额抓前 600 只（活跃池）
+    for pn in range(1, 4):
+        params = {
+            "pn": pn, "pz": 200, "po": 1, "np": 1, "fltt": 2, "invt": 2,
+            "ut": UT, "fid": "f6", "fs": base_fs, "fields": fields,
+        }
+        for x in fetch_clist(params):
+            code = str(x.get("f12") or "").strip()
+            if code:
+                pool[code] = x
+
+    # 补抓按换手前 200 只
+    params = {
+        "pn": 1, "pz": 200, "po": 1, "np": 1, "fltt": 2, "invt": 2,
+        "ut": UT, "fid": "f8", "fs": base_fs, "fields": fields,
+    }
+    for x in fetch_clist(params):
+        code = str(x.get("f12") or "").strip()
+        if code and code not in pool:
+            pool[code] = x
+
+    result = []
+    for x in pool.values():
+        code = str(x.get("f12") or "").strip()
+        name = str(x.get("f14") or "").strip()
+        if not code or not name or "ST" in name.upper():
+            continue
+        result.append({
+            "code": code,
+            "name": name,
+            "pct": sf(x.get("f3")),
+            "amount": sf(x.get("f6")),
+            "turnover": sf(x.get("f8")),
+            "vr": sf(x.get("f10")),
+            "float_cap": sf(x.get("f21")) / 1e8,
+            "main_net": sf(x.get("f62")),
+            "main_ratio": sf(x.get("f184")),
+            "industry": str(x.get("f100") or ""),
+        })
+    print(f"活跃股池 {len(result)} 只，其中主力净流入>0: {sum(1 for x in result if x['main_net'] > 0)} 只")
+    return result
 
 
 def secid_of(code):
@@ -195,65 +203,103 @@ def secid_of(code):
     return f"0.{code}"
 
 
-def check_ma_bullish(code):
+def fetch_kline(code, days=75):
     url = (
         "https://push2his.eastmoney.com/api/qt/stock/kline/get?"
-        f"secid={secid_of(code)}&klt=101&fqt=1&lmt=30&end=20500101&ut={UT}"
+        f"secid={secid_of(code)}&klt=101&fqt=1&lmt={days}&end=20500101&ut={KLINE_UT}"
         "&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57"
     )
-    try:
-        data = http_get_json(url, timeout=12)
-        klines = (data.get("data") or {}).get("klines") or []
-        closes = []
-        for k in klines:
-            parts = str(k).split(",")
-            if len(parts) >= 3:
-                closes.append(sf(parts[2]))
-        if len(closes) < 20:
-            return False, None
-        ma5 = sum(closes[-5:]) / 5
-        ma10 = sum(closes[-10:]) / 10
-        ma20 = sum(closes[-20:]) / 20
-        ok = (ma5 >= ma10 >= ma20) and (closes[-1] >= ma20)
-        return ok, {"ma5": ma5, "ma10": ma10, "ma20": ma20}
-    except Exception:
-        return False, None
-
-
-def load_lhb_context():
-    files = sorted(HISTORY_DIR.glob("*.json"))
-    if not files:
-        return {}, None
-    context = {}
-    latest_date = None
-    for f in files[-7:]:
+    for attempt in range(2):
         try:
-            obj = json.loads(f.read_text(encoding="utf-8"))
-            latest_date = obj.get("trade_date") or f.stem
-            for k, v in obj.items():
-                if isinstance(v, list):
-                    items = [x for x in v if isinstance(x, dict) and ("code" in x or "name" in x) and "net" in x]
-                    if items:
-                        for x in items:
-                            code = str(x.get("code") or "").strip()
-                            name = str(x.get("name") or "").strip()
-                            net = sf(x.get("net"))
-                            key = code or name
-                            if not key:
-                                continue
-                            rec = context.setdefault(key, {"name": name, "nets": []})
-                            if name:
-                                rec["name"] = name
-                            rec["nets"].append(net)
-                        break
+            data = http_get_json(url, timeout=12)
+            klines = (data.get("data") or {}).get("klines") or []
+            rows = []
+            for k in klines:
+                p = str(k).split(",")
+                if len(p) < 7:
+                    continue
+                rows.append({
+                    "open": sf(p[1]), "close": sf(p[2]),
+                    "high": sf(p[3]), "low": sf(p[4]),
+                    "vol": sf(p[5]), "amount": sf(p[6]),
+                })
+            return rows
         except Exception:
-            pass
-    for rec in context.values():
-        nets = rec["nets"]
-        rec["total"] = sum(nets)
-        rec["in_days"] = sum(1 for n in nets if n > 0)
-        rec["out_days"] = sum(1 for n in nets if n < 0)
-    return context, latest_date
+            time.sleep(0.8)
+    return []
+
+
+def check_ma_bullish(klines):
+    closes = [x["close"] for x in klines]
+    if len(closes) < 20:
+        return False
+    ma5 = sum(closes[-5:]) / 5
+    ma10 = sum(closes[-10:]) / 10
+    ma20 = sum(closes[-20:]) / 20
+    return (ma5 >= ma10 >= ma20) and (closes[-1] >= ma20)
+
+
+def check_breakout_pattern(klines, cfg):
+    flat_days = int(cfg.get("flat_days", 12))
+    if len(klines) < 45:
+        return False, "K线不足"
+
+    today = klines[-1]
+    prev = klines[-2]
+    flat = klines[-(flat_days + 1):-1]
+    hist = klines[-60:-(flat_days + 1)]
+    if len(flat) < 8 or len(hist) < 12:
+        return False, "窗口不足"
+
+    flat_high = max(x["high"] for x in flat)
+    flat_low = min(x["low"] for x in flat)
+    flat_close_max = max(x["close"] for x in flat)
+    flat_avg_vol = sum(x["vol"] for x in flat) / len(flat)
+    flat_amp = (flat_high - flat_low) / flat_low if flat_low > 0 else 9.9
+
+    if flat_amp > float(cfg.get("flat_amp_max", 0.15)):
+        return False, f"横盘振幅过大{flat_amp:.2%}"
+
+    peak = max(x["high"] for x in hist)
+    peak_idx = max(range(len(hist)), key=lambda i: hist[i]["high"])
+    early_low = min(x["low"] for x in hist[:peak_idx + 1]) if peak_idx >= 0 else peak
+    rise = (peak - early_low) / early_low if early_low > 0 else 0
+    drop = (peak - flat_low) / peak if peak > 0 else 0
+
+    if rise < float(cfg.get("prior_rise_min", 0.08)):
+        return False, f"前期涨幅不足{rise:.1%}"
+    if drop < float(cfg.get("prior_drop_min", 0.05)):
+        return False, f"回撤不足{drop:.1%}"
+
+    closes = [x["close"] for x in klines]
+    ma5 = sum(closes[-5:]) / 5
+    ma10 = sum(closes[-10:]) / 10
+    ma20 = sum(closes[-20:]) / 20
+    ma5_prev = sum(closes[-6:-1]) / 5
+
+    pct = (today["close"] - prev["close"]) / prev["close"] * 100 if prev["close"] else 0
+    pct_min, pct_max = cfg.get("pct_chg_range", [1.0, 9.5])
+
+    if not (pct_min <= pct <= pct_max):
+        return False, f"涨幅{pct:.2f}%"
+    if today["close"] <= today["open"]:
+        return False, "非阳线"
+    if today["close"] < ma20:
+        return False, "未站上MA20"
+    if ma5 < ma10 * 0.995 or ma5 < ma5_prev:
+        return False, "MA5未拐头"
+    if today["close"] < flat_close_max * float(cfg.get("breakout_ratio", 0.99)):
+        return False, "未突破横盘上沿"
+    if today["vol"] < flat_avg_vol * float(cfg.get("vol_expand_min", 1.1)):
+        return False, "量能未放大"
+    if today["close"] > flat_high * 1.10:
+        return False, "偏离上沿过大"
+
+    return True, {
+        "flat_days": flat_days, "flat_amp": flat_amp,
+        "rise": rise, "drop": drop,
+        "vol_expand": today["vol"] / flat_avg_vol if flat_avg_vol > 0 else 0,
+    }
 
 
 def call_deepseek(api_key, prompt, style):
@@ -266,9 +312,9 @@ def call_deepseek(api_key, prompt, style):
             {
                 "role": "system",
                 "content": (
-                    "你是A股盘后复盘助手。只能基于用户提供的数据进行分析，"
-                    "严禁编造不存在的数据、金额、席位或股票。"
-                    f"风格要求：{style}。使用简体中文，分段清楚。"
+                    "你是A股盘后复盘助手。只能基于用户提供的数据分析，严禁编造数据、金额、席位或股票。"
+                    "不要主动引用龙虎榜。"
+                    f"风格：{style}。使用简体中文，分段清楚。"
                 ),
             },
             {"role": "user", "content": prompt},
@@ -277,10 +323,7 @@ def call_deepseek(api_key, prompt, style):
     req = urllib.request.Request(
         url,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
     )
     with urllib.request.urlopen(req, timeout=60) as resp:
         data = json.loads(resp.read().decode("utf-8", errors="ignore"))
@@ -290,41 +333,31 @@ def call_deepseek(api_key, prompt, style):
     return str((choices[0].get("message") or {}).get("content") or "").strip()
 
 
-def send_feishu(webhook, secret, title, text):
-    chunks = []
-    lines = text.splitlines()
-    buf = []
-    cur_len = 0
-    for line in lines:
-        if cur_len + len(line) + 1 > 1200 and buf:
+def send_feishu(webhook, secret, title, text, template="indigo"):
+    chunks, buf, cur = [], [], 0
+    for line in text.splitlines():
+        if cur + len(line) + 1 > 1200 and buf:
             chunks.append("\n".join(buf))
             buf = [line]
-            cur_len = len(line)
+            cur = len(line)
         else:
             buf.append(line)
-            cur_len += len(line) + 1
+            cur += len(line) + 1
     if buf:
         chunks.append("\n".join(buf))
 
-    elements = [{"tag": "markdown", "content": c} for c in chunks[:8]]
-    elements.append({
-        "tag": "markdown",
-        "content": "数据来自公开接口与规则初筛，AI 研判仅供复盘参考，不构成投资建议。",
-    })
+    elements = [{"tag": "markdown", "content": c} for c in chunks[:10]]
+    elements.append({"tag": "markdown", "content": "规则初筛+AI整理，仅作复盘参考，不构成投资建议。"})
 
     card = {
         "config": {"wide_screen_mode": True},
-        "header": {
-            "template": "indigo",
-            "title": {"tag": "plain_text", "content": title},
-        },
+        "header": {"template": template, "title": {"tag": "plain_text", "content": title}},
         "elements": elements,
     }
     payload = {"msg_type": "interactive", "card": card}
     if secret:
         ts = str(int(time.time()))
-        string_to_sign = f"{ts}\n{secret}"
-        code = hmac.new(string_to_sign.encode("utf-8"), digestmod=hashlib.sha256).digest()
+        code = hmac.new(f"{ts}\n{secret}".encode("utf-8"), digestmod=hashlib.sha256).digest()
         payload["timestamp"] = ts
         payload["sign"] = base64.b64encode(code).decode("utf-8")
 
@@ -337,143 +370,196 @@ def send_feishu(webhook, secret, title, text):
         print("飞书发送:", resp.status, resp.read().decode("utf-8", errors="ignore"))
 
 
-def main():
-    cfg = load_config()
+def get_env_common():
     api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
     if not api_key:
         raise SystemExit("缺少 DEEPSEEK_API_KEY")
+    return api_key
 
-    webhook = (
-        os.getenv("FEISHU_WEBHOOK_REVIEW", "").strip()
-        or os.getenv("FEISHU_WEBHOOK_7D", "").strip()
-    )
-    secret = (
-        os.getenv("FEISHU_SECRET_REVIEW", "").strip()
-        or os.getenv("FEISHU_SECRET_7D", "").strip()
-    )
+
+def run_full():
+    cfg = load_cfg(FULL_CONFIG_PATH, DEFAULT_FULL)
+    api_key = get_env_common()
+    webhook = os.getenv("FEISHU_WEBHOOK_REVIEW", "").strip() or os.getenv("FEISHU_WEBHOOK_7D", "").strip()
+    secret = os.getenv("FEISHU_SECRET_REVIEW", "").strip() or os.getenv("FEISHU_SECRET_7D", "").strip()
     if not webhook:
-        raise SystemExit("缺少 FEISHU_WEBHOOK_REVIEW（或 FEISHU_WEBHOOK_7D）")
+        raise SystemExit("缺少 FEISHU_WEBHOOK_REVIEW")
 
     top_n = int(cfg.get("top_boards", 5))
     min_board_net = float(cfg.get("min_board_net_inflow", 10000000))
+    boards = fetch_boards(top_n, min_board_net)
+    hot_names = {b["name"] for b in boards}
 
-    industry_boards = fetch_boards("industry", min_board_net, top_n)
-    concept_boards = fetch_boards("concept", min_board_net, top_n)
-    all_boards = sorted(industry_boards + concept_boards, key=lambda x: x["net"], reverse=True)[:top_n]
-
-    stocks_raw = fetch_active_stocks(pages=3, page_size=300)
-    flow_map = fetch_moneyflow_map(pages=3, page_size=300)
-
-    cap_min, cap_max = cfg.get("market_cap_range", [20, 500])
+    stocks = fetch_market_stocks()
+    cap_min, cap_max = cfg.get("float_cap_range") or cfg.get("market_cap_range", [20, 500])
     pct_min, pct_max = cfg.get("pct_chg_range", [-3, 10])
     to_min, to_max = cfg.get("turnover_range", [1, 25])
     min_vr = float(cfg.get("min_volume_ratio", 0.5))
-    require_ma = bool(cfg.get("require_ma_bullish", False))
 
     candidates = []
-    for x in stocks_raw:
-        code = str(x.get("f12") or "").strip()
-        name = str(x.get("f14") or "").strip()
-        if not code or not name:
+    for s in stocks:
+        if s["float_cap"] > 0 and not (cap_min <= s["float_cap"] <= cap_max):
             continue
-        pct = sf(x.get("f3"))
-        turnover = sf(x.get("f8"))
-        vr = sf(x.get("f10"))
-        float_cap = sf(x.get("f21")) / 1e8
-        amount = sf(x.get("f6"))
-        flow = flow_map.get(code, {})
-        main_net = sf(flow.get("net"))
-
-        if float_cap > 0 and not (cap_min <= float_cap <= cap_max):
+        if not (pct_min <= s["pct"] <= pct_max):
             continue
-        if not (pct_min <= pct <= pct_max):
+        if not (to_min <= s["turnover"] <= to_max):
             continue
-        if not (to_min <= turnover <= to_max):
+        if s["vr"] < min_vr:
             continue
-        if vr < min_vr:
+        if s["main_net"] <= 0:
             continue
+        candidates.append(s)
 
-        candidates.append({
-            "code": code,
-            "name": name,
-            "pct": pct,
-            "turnover": turnover,
-            "vr": vr,
-            "float_cap": float_cap,
-            "main_net": main_net,
-            "amount": amount,
-            "industry": str(x.get("f100") or ""),
-        })
+    candidates.sort(key=lambda x: (x["main_ratio"], x["main_net"]), reverse=True)
+    candidates = candidates[:int(cfg.get("max_candidates", 25))]
+    print(f"全市场资金初筛 {len(candidates)} 只")
 
-    if any(abs(c["main_net"]) > 0 for c in candidates):
-        candidates = [c for c in candidates if c["main_net"] > 0]
-
-    candidates.sort(key=lambda x: (x["main_net"], x["amount"]), reverse=True)
-    max_cand = int(cfg.get("max_candidates", 25))
-    candidates = candidates[:max_cand]
-    print(f"规则初筛候选 {len(candidates)} 只")
-
-    if require_ma and candidates:
+    if cfg.get("require_ma_bullish") and candidates:
         passed = []
-        for item in candidates[:25]:
-            ok, ma_info = check_ma_bullish(item["code"])
-            if ok:
-                item["ma"] = ma_info
-                passed.append(item)
-            time.sleep(0.08)
+        for c in candidates[:25]:
+            klines = fetch_kline(c["code"])
+            if check_ma_bullish(klines):
+                passed.append(c)
+            time.sleep(0.1)
         if passed:
             candidates = passed
 
-    lhb_ctx, lhb_date = load_lhb_context()
-    for item in candidates:
-        rec = lhb_ctx.get(item["code"]) or lhb_ctx.get(item["name"])
-        if rec:
-            item["lhb_total"] = rec.get("total", 0)
-            item["lhb_in"] = rec.get("in_days", 0)
-            item["lhb_out"] = rec.get("out_days", 0)
-
-    board_lines = []
-    for i, b in enumerate(all_boards, 1):
-        board_lines.append(
-            f"{i}. [{b['type']}] {b['name']} 涨{b['pct']:+.2f}% 主力{fmt(b['net'])} 领涨:{b['leader'] or '—'}"
-        )
-
-    cand_lines = []
-    for i, c in enumerate(candidates, 1):
-        lhb_txt = ""
-        if "lhb_total" in c:
-            lhb_txt = f"｜龙虎榜7日{fmt(c['lhb_total'])}({c['lhb_in']}入{c['lhb_out']}出)"
-        cand_lines.append(
-            f"{i}. {c['name']}({c['code']}) 涨{c['pct']:+.2f}% 换手{c['turnover']:.1f}% "
-            f"量比{c['vr']:.2f} 流通{c['float_cap']:.0f}亿 主力{fmt(c['main_net'])} "
-            f"成交{fmt(c['amount']).lstrip('+')} 板块:{c['industry'] or '—'}{lhb_txt}"
-        )
+    board_lines = [
+        f"{i}. [{b['type']}] {b['name']} 涨{b['pct']:+.2f}% 主力{fmt(b['net'])} 领涨:{b['leader'] or '—'}"
+        for i, b in enumerate(boards, 1)
+    ]
+    cand_lines = [
+        f"{i}. {c['name']}({c['code']}) 涨{c['pct']:+.2f}% 换手{c['turnover']:.1f}% 量比{c['vr']:.2f} "
+        f"流通{c['float_cap']:.0f}亿 主力{fmt(c['main_net'])}({c['main_ratio']:+.2f}%) "
+        f"成交{fmt(c['amount']).lstrip('+')} 板块:{c['industry'] or '—'}"
+        + ("(主线参考)" if c["industry"] in hot_names else "")
+        for i, c in enumerate(candidates, 1)
+    ]
 
     prompt = (
-        f"【复盘任务】请基于以下真实数据做盘后复盘，给出次日观察池。\n"
-        f"【龙虎榜日期参考】{lhb_date or '无'}\n\n"
-        f"【一、活跃/主力净流入板块 TOP{len(all_boards)}】\n"
-        + ("\n".join(board_lines) if board_lines else "无符合条件板块") + "\n\n"
-        f"【二、规则初筛候选个股（共{len(candidates)}只）】\n"
-        + ("\n".join(cand_lines) if cand_lines else "无符合条件个股") + "\n\n"
-        f"【输出要求】\n"
-        f"1. 先用3-5句话总结今日资金主线与短线情绪（只能基于上面数据）。\n"
-        f"2. 列出今天最强主线板块（最多3个）及理由。\n"
-        f"3. 给出次日观察池（最多{cfg.get('watchlist_size', 8)}只，只能从上面候选个股里选，不能新增股票），"
-        f"每只写：名称代码、所属板块、为什么进观察池、量能/图形/龙虎榜特征、次日观察要点、风险提示。\n"
-        f"4. 如果候选股很少或数据不足，要明确说明，不要硬凑。"
+        "【全市场资金复盘任务】请只根据下面提供的活跃股和板块资金数据做盘后复盘。\n\n"
+        f"【一、主力净流入板块 TOP{len(boards)}】\n"
+        + ("\n".join(board_lines) if board_lines else "无") + "\n\n"
+        f"【二、规则初筛个股（共{len(candidates)}只）】\n"
+        + ("\n".join(cand_lines) if cand_lines else "无") + "\n\n"
+        "【输出要求】\n"
+        "1. 用3-5句总结今日资金主线和短线情绪。\n"
+        "2. 列出今天最强参考板块（最多3个）及理由。\n"
+        f"3. 给出次日观察池（最多{cfg.get('watchlist_size', 8)}只，只能从上面候选里选），"
+        "每只写：名称代码、板块、主力净流入/占比、量价特征、次日观察要点、风险提示。\n"
+        "4. 不要提龙虎榜、游资席位、连板；候选少就如实说明。"
     )
 
     try:
-        analysis = call_deepseek(api_key, prompt, cfg.get("ai_style", DEFAULT_CONFIG["ai_style"]))
+        analysis = call_deepseek(api_key, prompt, cfg.get("ai_style", DEFAULT_FULL["ai_style"]))
     except Exception as e:
-        print("DeepSeek 调用失败，降级为规则摘要:", e)
-        analysis = "（AI 调用失败，以下为规则初筛摘要）\n\n**主线板块**\n" + "\n".join(board_lines[:5]) + "\n\n**候选个股**\n" + "\n".join(cand_lines[:10])
+        print("DeepSeek 失败:", e)
+        analysis = "AI调用失败，规则摘要：\n" + "\n".join(cand_lines[:10])
 
     bj_now = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
-    title = f"🧭 全市场复盘与次日观察池 · {bj_now}"
-    send_feishu(webhook, secret, title, analysis)
+    send_feishu(webhook, secret, f"🧭 全市场复盘与次日观察池 · {bj_now}", analysis)
+
+
+def run_breakout():
+    cfg = load_cfg(BREAKOUT_CONFIG_PATH, DEFAULT_BREAKOUT)
+    api_key = get_env_common()
+    webhook = (
+        os.getenv("FEISHU_WEBHOOK_BREAKOUT", "").strip()
+        or os.getenv("FEISHU_WEBHOOK_REVIEW", "").strip()
+        or os.getenv("FEISHU_WEBHOOK_7D", "").strip()
+    )
+    secret = (
+        os.getenv("FEISHU_SECRET_BREAKOUT", "").strip()
+        or os.getenv("FEISHU_SECRET_REVIEW", "").strip()
+        or os.getenv("FEISHU_SECRET_7D", "").strip()
+    )
+    if not webhook:
+        raise SystemExit("缺少 FEISHU_WEBHOOK_BREAKOUT")
+
+    top_n = int(cfg.get("top_boards", 5))
+    boards = fetch_boards(top_n, 10000000)
+    hot_names = {b["name"] for b in boards}
+
+    stocks = fetch_market_stocks()
+    cap_min, cap_max = cfg.get("float_cap_range", [20, 500])
+    pct_min, pct_max = cfg.get("pct_chg_range", [1.0, 9.5])
+    to_min, to_max = cfg.get("turnover_range", [1.0, 25])
+    min_vr = float(cfg.get("min_volume_ratio", 0.7))
+    main_net_min = float(cfg.get("main_net_min", 5000000))
+    main_ratio_min = float(cfg.get("main_ratio_min", 1.0))
+
+    prelim = []
+    for s in stocks:
+        if s["float_cap"] > 0 and not (cap_min <= s["float_cap"] <= cap_max):
+            continue
+        if not (pct_min <= s["pct"] <= pct_max):
+            continue
+        if not (to_min <= s["turnover"] <= to_max):
+            continue
+        if s["vr"] < min_vr:
+            continue
+        if s["main_net"] < main_net_min or s["main_ratio"] < main_ratio_min:
+            continue
+        prelim.append(s)
+
+    prelim.sort(key=lambda x: (x["main_ratio"], x["main_net"]), reverse=True)
+    print(f"资金/量价初筛 {len(prelim)} 只")
+
+    max_check = int(cfg.get("max_kline_check", 120))
+    candidates = []
+    for item in prelim[:max_check]:
+        klines = fetch_kline(item["code"])
+        ok, info = check_breakout_pattern(klines, cfg)
+        if not ok:
+            continue
+        item["pattern"] = info
+        item["sector_ref"] = "主线参考" if item["industry"] in hot_names else "非主线"
+        candidates.append(item)
+        time.sleep(0.1)
+
+    candidates.sort(key=lambda x: (x["main_ratio"], x["pattern"]["vol_expand"], x["main_net"]), reverse=True)
+    candidates = candidates[:int(cfg.get("max_candidates", 20))]
+    print(f"横盘启动形态通过 {len(candidates)} 只")
+
+    board_lines = [
+        f"{i}. [{b['type']}] {b['name']} 涨{b['pct']:+.2f}% 主力{fmt(b['net'])} 领涨:{b['leader'] or '—'}"
+        for i, b in enumerate(boards, 1)
+    ]
+    cand_lines = []
+    for i, c in enumerate(candidates, 1):
+        p = c["pattern"]
+        cand_lines.append(
+            f"{i}. {c['name']}({c['code']}) 涨{c['pct']:+.2f}% 换手{c['turnover']:.1f}% 量比{c['vr']:.2f} "
+            f"流通{c['float_cap']:.0f}亿 主力{fmt(c['main_net'])}(占比{c['main_ratio']:+.2f}%) "
+            f"板块:{c['industry'] or '—'}({c['sector_ref']}) | "
+            f"形态:前期涨{p['rise']*100:.0f}%→回撤{p['drop']*100:.0f}%→横盘{p['flat_days']}天振幅{p['flat_amp']*100:.1f}%→"
+            f"今日放量{p['vol_expand']:.2f}倍突破上沿"
+        )
+
+    prompt = (
+        "【横盘启动复盘任务】以下是硬筛出的“上涨→回落→横盘→今日启动+主力净流入”候选股。\n"
+        "板块只作参考，不是硬性条件。\n\n"
+        f"【一、今日主力净流入板块（仅参考）】\n"
+        + ("\n".join(board_lines) if board_lines else "无") + "\n\n"
+        f"【二、横盘启动候选（共{len(candidates)}只）】\n"
+        + ("\n".join(cand_lines) if cand_lines else "今日无符合形态的股票") + "\n\n"
+        "【输出要求】\n"
+        "1. 用3-5句总结候选股整体特征（资金强度、启动质量）。\n"
+        "2. 列出参考板块（最多3个）。\n"
+        f"3. 给出次日观察池（最多{cfg.get('watchlist_size', 8)}只，只能从候选里选），"
+        "每只写：名称代码、板块、主力净流入/占比、横盘/回撤/放量突破特征、次日观察要点、风险提示。\n"
+        "4. 不要提龙虎榜、游资席位、连板；候选为0就如实说明。"
+    )
+
+    try:
+        analysis = call_deepseek(api_key, prompt, cfg.get("ai_style", DEFAULT_BREAKOUT["ai_style"]))
+    except Exception as e:
+        print("DeepSeek 失败:", e)
+        analysis = "AI调用失败，规则摘要：\n" + "\n".join(cand_lines[:10])
+
+    bj_now = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
+    send_feishu(webhook, secret, f"🧭 横盘启动+资金流入复盘 · {bj_now}", analysis, template="turquoise")
 
 
 if __name__ == "__main__":
-    main()
+    run_full()
