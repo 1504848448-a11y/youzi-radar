@@ -262,7 +262,7 @@ def call_deepseek(api_key, prompt, style):
     payload = {
         "model": "deepseek-chat",
         "temperature": 0.2,
-        "max_tokens": 1400,
+        "max_tokens": 2400,
         "messages": [
             {
                 "role": "system",
