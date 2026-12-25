@@ -14,17 +14,25 @@ CONFIG_PATH = ROOT / "config" / "review_config.json"
 HISTORY_DIR = ROOT / "history"
 
 DEFAULT_CONFIG = {
-    "market_cap_range": [50, 200],
-    "pct_chg_range": [3, 5],
-    "turnover_range": [5, 10],
-    "min_volume_ratio": 1.0,
-    "require_ma_bullish": True,
-    "min_board_net_inflow": 30000000,
+    "market_cap_range": [20, 500],
+    "pct_chg_range": [-3, 10],
+    "turnover_range": [1, 25],
+    "min_volume_ratio": 0.5,
+    "require_ma_bullish": False,
+    "min_board_net_inflow": 10000000,
     "top_boards": 5,
     "max_candidates": 25,
     "watchlist_size": 8,
     "ai_style": "稳健复盘，只基于给定数据分析，禁止编造数据；输出简洁，适合手机阅读",
 }
+
+HOSTS = [
+    "https://push2.eastmoney.com",
+    "https://82.push2.eastmoney.com",
+    "https://push2delay.eastmoney.com",
+]
+
+UT = "fa5fd1943c7b386f172d6893dbfba10b"
 
 
 def sf(v, default=0.0):
@@ -58,6 +66,25 @@ def http_get_json(url, timeout=15):
         return json.loads(resp.read().decode("utf-8", errors="ignore"))
 
 
+def eastmoney_clist(params):
+    last_err = None
+    for host in HOSTS:
+        try:
+            url = host + "/api/qt/clist/get?" + urllib.parse.urlencode(params)
+            data = http_get_json(url)
+            diff = (data.get("data") or {}).get("diff") or []
+            if isinstance(diff, dict):
+                diff = list(diff.values())
+            if diff:
+                return diff
+        except Exception as e:
+            last_err = e
+            time.sleep(0.3)
+    if last_err:
+        print("东财接口失败:", last_err)
+    return []
+
+
 def load_config():
     cfg = dict(DEFAULT_CONFIG)
     if CONFIG_PATH.exists():
@@ -71,8 +98,7 @@ def load_config():
 
 
 def fetch_boards(sector_type, min_net, top_n):
-    # m:90+t:2 行业板块，m:90+t:3 概念板块
-    fs = "m:90+t:2+f:!50" if sector_type == "industry" else "m:90+t:3+f:!50"
+    fs = "m:90+t:2" if sector_type == "industry" else "m:90+t:3"
     params = {
         "pn": 1,
         "pz": 50,
@@ -80,41 +106,34 @@ def fetch_boards(sector_type, min_net, top_n):
         "np": 1,
         "fltt": 2,
         "invt": 2,
+        "ut": UT,
         "fid": "f62",
         "fs": fs,
         "fields": "f12,f14,f3,f62,f184,f128,f136",
     }
-    url = "https://push2.eastmoney.com/api/qt/clist/get?" + urllib.parse.urlencode(params)
-    try:
-        data = http_get_json(url)
-        diff = (data.get("data") or {}).get("diff") or []
-        if isinstance(diff, dict):
-            diff = list(diff.values())
-        result = []
-        for x in diff[:30]:
-            net = sf(x.get("f62"))
-            if net < min_net:
-                continue
-            result.append({
-                "name": str(x.get("f14") or ""),
-                "code": str(x.get("f12") or ""),
-                "pct": sf(x.get("f3")),
-                "net": net,
-                "leader": str(x.get("f128") or ""),
-                "type": "行业" if sector_type == "industry" else "概念",
-            })
-        result.sort(key=lambda x: x["net"], reverse=True)
-        return result[:top_n]
-    except Exception as e:
-        print("板块拉取失败:", sector_type, e)
-        return []
+    diff = eastmoney_clist(params)
+    result = []
+    for x in diff:
+        net = sf(x.get("f62"))
+        if net < min_net:
+            continue
+        result.append({
+            "name": str(x.get("f14") or ""),
+            "code": str(x.get("f12") or ""),
+            "pct": sf(x.get("f3")),
+            "net": net,
+            "leader": str(x.get("f128") or ""),
+            "type": "行业" if sector_type == "industry" else "概念",
+        })
+    result.sort(key=lambda x: x["net"], reverse=True)
+    print(f"板块[{sector_type}] 原始{len(diff)} 达标{len(result)}")
+    return result[:top_n]
 
 
-def fetch_active_stocks(pages=3, page_size=500):
-    # 按成交额降序抓前 pages*page_size 只活跃股
+def fetch_active_stocks(pages=3, page_size=300):
     all_items = []
     fs = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23"
-    fields = "f12,f14,f2,f3,f6,f8,f10,f20,f21,f62,f100"
+    fields = "f12,f14,f2,f3,f6,f8,f10,f20,f21,f100"
     for pn in range(1, pages + 1):
         params = {
             "pn": pn,
@@ -123,22 +142,51 @@ def fetch_active_stocks(pages=3, page_size=500):
             "np": 1,
             "fltt": 2,
             "invt": 2,
+            "ut": UT,
             "fid": "f6",
             "fs": fs,
             "fields": fields,
         }
-        url = "https://push2.eastmoney.com/api/qt/clist/get?" + urllib.parse.urlencode(params)
-        try:
-            data = http_get_json(url)
-            diff = (data.get("data") or {}).get("diff") or []
-            if isinstance(diff, dict):
-                diff = list(diff.values())
-            all_items.extend(diff)
-        except Exception as e:
-            print("个股列表拉取失败 page", pn, e)
+        diff = eastmoney_clist(params)
+        if not diff:
             break
-        time.sleep(0.15)
+        all_items.extend(diff)
+        time.sleep(0.2)
+    print(f"个股行情原始抓取 {len(all_items)} 只")
     return all_items
+
+
+def fetch_moneyflow_map(pages=3, page_size=300):
+    mp = {}
+    fs = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23"
+    fields = "f12,f14,f62,f184"
+    for pn in range(1, pages + 1):
+        params = {
+            "pn": pn,
+            "pz": page_size,
+            "po": 1,
+            "np": 1,
+            "fltt": 2,
+            "invt": 2,
+            "ut": UT,
+            "fid": "f62",
+            "fs": fs,
+            "fields": fields,
+        }
+        diff = eastmoney_clist(params)
+        if not diff:
+            break
+        for x in diff:
+            code = str(x.get("f12") or "").strip()
+            if not code:
+                continue
+            mp[code] = {
+                "net": sf(x.get("f62")),
+                "ratio": sf(x.get("f184")),
+            }
+        time.sleep(0.2)
+    print(f"资金流映射抓取 {len(mp)} 只")
+    return mp
 
 
 def secid_of(code):
@@ -150,7 +198,7 @@ def secid_of(code):
 def check_ma_bullish(code):
     url = (
         "https://push2his.eastmoney.com/api/qt/stock/kline/get?"
-        f"secid={secid_of(code)}&klt=101&fqt=1&lmt=30&end=20500101"
+        f"secid={secid_of(code)}&klt=101&fqt=1&lmt=30&end=20500101&ut={UT}"
         "&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57"
     )
     try:
@@ -183,7 +231,6 @@ def load_lhb_context():
             obj = json.loads(f.read_text(encoding="utf-8"))
             if not latest_date:
                 latest_date = obj.get("trade_date") or f.stem
-            # 兼容不同字段结构
             for k, v in obj.items():
                 if isinstance(v, list):
                     items = [x for x in v if isinstance(x, dict) and ("code" in x or "name" in x) and "net" in x]
@@ -222,7 +269,7 @@ def call_deepseek(api_key, prompt, style):
                 "content": (
                     "你是A股盘后复盘助手。只能基于用户提供的数据进行分析，"
                     "严禁编造不存在的数据、金额、席位或股票。"
-                    f"风格要求：{style}。使用简体中文，分段清楚，少用宽表格。"
+                    f"风格要求：{style}。使用简体中文，分段清楚。"
                 ),
             },
             {"role": "user", "content": prompt},
@@ -245,7 +292,6 @@ def call_deepseek(api_key, prompt, style):
 
 
 def send_feishu(webhook, secret, title, text):
-    # 分段避免飞书卡片单块超长
     chunks = []
     lines = text.splitlines()
     buf = []
@@ -310,18 +356,20 @@ def main():
         raise SystemExit("缺少 FEISHU_WEBHOOK_REVIEW（或 FEISHU_WEBHOOK_7D）")
 
     top_n = int(cfg.get("top_boards", 5))
-    min_board_net = float(cfg.get("min_board_net_inflow", 30000000))
+    min_board_net = float(cfg.get("min_board_net_inflow", 10000000))
 
     industry_boards = fetch_boards("industry", min_board_net, top_n)
     concept_boards = fetch_boards("concept", min_board_net, top_n)
     all_boards = sorted(industry_boards + concept_boards, key=lambda x: x["net"], reverse=True)[:top_n]
 
-    stocks_raw = fetch_active_stocks(pages=3, page_size=500)
-    cap_min, cap_max = cfg.get("market_cap_range", [50, 200])
-    pct_min, pct_max = cfg.get("pct_chg_range", [3, 5])
-    to_min, to_max = cfg.get("turnover_range", [5, 10])
-    min_vr = float(cfg.get("min_volume_ratio", 1.0))
-    require_ma = bool(cfg.get("require_ma_bullish", True))
+    stocks_raw = fetch_active_stocks(pages=3, page_size=300)
+    flow_map = fetch_moneyflow_map(pages=3, page_size=300)
+
+    cap_min, cap_max = cfg.get("market_cap_range", [20, 500])
+    pct_min, pct_max = cfg.get("pct_chg_range", [-3, 10])
+    to_min, to_max = cfg.get("turnover_range", [1, 25])
+    min_vr = float(cfg.get("min_volume_ratio", 0.5))
+    require_ma = bool(cfg.get("require_ma_bullish", False))
 
     candidates = []
     for x in stocks_raw:
@@ -333,18 +381,17 @@ def main():
         turnover = sf(x.get("f8"))
         vr = sf(x.get("f10"))
         float_cap = sf(x.get("f21")) / 1e8
-        main_net = sf(x.get("f62"))
         amount = sf(x.get("f6"))
+        flow = flow_map.get(code, {})
+        main_net = sf(flow.get("net"))
 
-        if not (cap_min <= float_cap <= cap_max):
+        if float_cap > 0 and not (cap_min <= float_cap <= cap_max):
             continue
         if not (pct_min <= pct <= pct_max):
             continue
         if not (to_min <= turnover <= to_max):
             continue
         if vr < min_vr:
-            continue
-        if main_net <= 0:
             continue
 
         candidates.append({
@@ -359,9 +406,13 @@ def main():
             "industry": str(x.get("f100") or ""),
         })
 
+    if any(abs(c["main_net"]) > 0 for c in candidates):
+        candidates = [c for c in candidates if c["main_net"] > 0]
+
     candidates.sort(key=lambda x: (x["main_net"], x["amount"]), reverse=True)
     max_cand = int(cfg.get("max_candidates", 25))
     candidates = candidates[:max_cand]
+    print(f"规则初筛候选 {len(candidates)} 只")
 
     if require_ma and candidates:
         passed = []
@@ -373,10 +424,6 @@ def main():
             time.sleep(0.08)
         if passed:
             candidates = passed
-        else:
-            # 如果均线条件太严导致全灭，保留规则初筛结果并标注
-            for item in candidates:
-                item["ma_note"] = "均线条件未全部满足"
 
     lhb_ctx, lhb_date = load_lhb_context()
     for item in candidates:
@@ -414,7 +461,7 @@ def main():
         f"1. 先用3-5句话总结今日资金主线与短线情绪（只能基于上面数据）。\n"
         f"2. 列出今天最强主线板块（最多3个）及理由。\n"
         f"3. 给出次日观察池（最多{cfg.get('watchlist_size', 8)}只，只能从上面候选个股里选，不能新增股票），"
-        f"每只写：名称代码、所属板块、为什么进观察池、图形/量能/龙虎榜特征、次日观察要点、风险提示。\n"
+        f"每只写：名称代码、所属板块、为什么进观察池、量能/图形/龙虎榜特征、次日观察要点、风险提示。\n"
         f"4. 如果候选股很少或数据不足，要明确说明，不要硬凑。"
     )
 
