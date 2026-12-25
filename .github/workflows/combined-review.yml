@@ -1,0 +1,27 @@
+name: 合并复盘（全市场+横盘启动）
+
+on:
+  schedule:
+    - cron: "15 12 * * 1-5"  # 北京时间 20:15，只跑这一次，抓一次数据发两个机器人
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  combined-review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: 一次抓取并推送两个机器人
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          FEISHU_WEBHOOK_REVIEW: ${{ secrets.FEISHU_WEBHOOK_REVIEW }}
+          FEISHU_SECRET_REVIEW: ${{ secrets.FEISHU_SECRET_REVIEW }}
+          FEISHU_WEBHOOK_BREAKOUT: ${{ secrets.FEISHU_WEBHOOK_BREAKOUT }}
+          FEISHU_SECRET_BREAKOUT: ${{ secrets.FEISHU_SECRET_BREAKOUT }}
+          FEISHU_WEBHOOK_7D: ${{ secrets.FEISHU_WEBHOOK_7D }}
+        run: python tools/combined_review.py
