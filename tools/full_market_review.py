@@ -150,33 +150,47 @@ def fetch_boards_eastmoney(top_n, min_net=10000000):
 
 def fetch_boards_sina(top_n, min_net=10000000):
     rows = []
-    url = (
-        "http://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
-        "MoneyFlow.ssl_bkzj_bk?page=1&num=30&sort=netamount&asc=0&bankuai=&shangzhang="
-    )
-    try:
-        text = http_get_text(url, encoding="gbk", timeout=12, referer="https://finance.sina.com.cn/")
-        arr = json.loads(text)
-        for x in arr:
-            net = sf(x.get("netamount") or x.get("r0_net"))
-            if abs(net) > 1e7 and abs(net) < 1e9:
-                net = net * 10000  # 防止单位是万元
-            if net < min_net:
+    # 新浪行业与概念板块资金流接口
+    urls = [
+        ("industry", "http://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_bkzj_bk?page=1&num=30&sort=netamount&asc=0&fenlei=0"),
+        ("concept", "http://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_bkzj_bk?page=1&num=30&sort=netamount&asc=0&fenlei=1"),
+    ]
+    for btype, url in urls:
+        try:
+            text = http_get_text(url, encoding="gbk", timeout=12, referer="https://finance.sina.com.cn/")
+            # 安全解析：新浪可能返回纯文本错误页或非数组格式
+            arr = None
+            try:
+                arr = json.loads(text)
+            except Exception:
+                print(f"新浪板块[{btype}]非JSON响应，跳过: {text[:80]}")
                 continue
-            rows.append({
-                "name": str(x.get("name") or ""),
-                "code": str(x.get("category") or ""),
-                "pct": sf(x.get("avg_changeratio")) * 100 if abs(sf(x.get("avg_changeratio"))) < 1 else sf(x.get("avg_changeratio")),
-                "net": net,
-                "leader": "",
-                "type": "板块",
-            })
-        rows.sort(key=lambda x: x["net"], reverse=True)
-        print(f"新浪板块兜底获取 {len(rows)} 条")
-        return rows[:top_n]
-    except Exception as e:
-        print("新浪板块兜底失败:", e)
-        return []
+
+            if not isinstance(arr, list) or len(arr) == 0:
+                continue
+
+            for x in arr:
+                if not isinstance(x, dict):
+                    continue
+                net = sf(x.get("netamount") or x.get("r0_net"))
+                # 新浪 netamount 单位通常为万元，转换为元
+                if abs(net) < 1e6:
+                    net = net * 10000
+                if net < min_net:
+                    continue
+                rows.append({
+                    "name": str(x.get("name") or ""),
+                    "code": str(x.get("category") or ""),
+                    "pct": sf(x.get("avg_changeratio")) * 100 if abs(sf(x.get("avg_changeratio"))) < 1 else sf(x.get("avg_changeratio")),
+                    "net": net,
+                    "leader": "",
+                    "type": "行业" if btype == "industry" else "概念",
+                })
+        except Exception as e:
+            print(f"新浪板块[{btype}]兜底失败: {e}")
+    rows.sort(key=lambda x: x["net"], reverse=True)
+    print(f"新浪板块兜底获取 {len(rows)} 条")
+    return rows[:top_n]
 
 
 def fetch_boards(top_n, min_net=10000000):
@@ -187,7 +201,7 @@ def fetch_boards(top_n, min_net=10000000):
     return fetch_boards_sina(top_n, min_net)
 
 
-# ===================== 个股行情 + 资金流 =====================
+# ===================== 个股行情 =====================
 
 def tencent_prefix(code):
     if code.startswith(("6", "9", "5")):
@@ -251,9 +265,11 @@ def fetch_market_stocks_sina_tencent():
         try:
             text = http_get_text(url, encoding="gbk", timeout=12, referer="https://finance.sina.com.cn/")
             arr = json.loads(text)
-            if not arr:
+            if not isinstance(arr, list) or not arr:
                 break
             for x in arr:
+                if not isinstance(x, dict):
+                    continue
                 code = str(x.get("code") or "").strip()
                 name = str(x.get("name") or "").strip()
                 if not code or not name or "ST" in name.upper():
@@ -279,36 +295,15 @@ def fetch_market_stocks_sina_tencent():
     if not raw:
         return []
 
-    # 2. 腾讯批量补资金流、量比、换手率
+    # 2. 腾讯批量补换手率、量比、实时涨跌幅
     codes = list(raw.keys())
     batch_size = 60
     for i in range(0, len(codes), batch_size):
         batch = codes[i:i + batch_size]
-        q_ff = ",".join("ff_" + tencent_prefix(c) for c in batch)
         q_hq = ",".join(tencent_prefix(c) for c in batch)
         try:
-            txt_ff = http_get_text(
-                f"http://qt.gtimg.cn/q={q_ff}", encoding="gbk", timeout=12,
-                referer="https://gu.qq.com/"
-            )
-            for line in txt_ff.split(";"):
-                line = line.strip()
-                if not line or '="' not in line:
-                    continue
-                val = line.split('="', 1)[1].rstrip('"')
-                parts = val.split("~")
-                if len(parts) < 5:
-                    continue
-                code = parts[0][2:]
-                if code in raw:
-                    raw[code]["main_net"] = sf(parts[3]) * 10000  # 万元 -> 元
-                    raw[code]["main_ratio"] = sf(parts[4])
-        except Exception as e:
-            print("腾讯资金流批量失败:", e)
-
-        try:
             txt_hq = http_get_text(
-                f"http://qt.gtimg.cn/q={q_hq}", encoding="gbk", timeout=12,
+                f"https://qt.gtimg.cn/q={q_hq}", encoding="gbk", timeout=12,
                 referer="https://gu.qq.com/"
             )
             for line in txt_hq.split(";"):
@@ -323,8 +318,8 @@ def fetch_market_stocks_sina_tencent():
                 if code in raw:
                     raw[code]["turnover"] = sf(parts[38])
                     raw[code]["vr"] = sf(parts[49])
-                    if sf(parts[33]) != 0:
-                        raw[code]["pct"] = sf(parts[33])
+                    if sf(parts[32]) != 0:
+                        raw[code]["pct"] = sf(parts[32])
                     if sf(parts[37]) > 0:
                         raw[code]["amount"] = sf(parts[37]) * 10000
         except Exception as e:
@@ -342,7 +337,7 @@ def fetch_market_stocks():
 
     print("东财个股/资金流异常，切换 新浪+腾讯 兜底")
     stocks = fetch_market_stocks_sina_tencent()
-    print(f"新浪+腾讯活跃股池 {len(stocks)} 只，主力净流入>0: {sum(1 for x in stocks if x['main_net'] > 0)} 只")
+    print(f"新浪+腾讯活跃股池 {len(stocks)} 只")
     return stocks
 
 
