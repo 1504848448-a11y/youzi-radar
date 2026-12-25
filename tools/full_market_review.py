@@ -229,8 +229,7 @@ def load_lhb_context():
     for f in files[-7:]:
         try:
             obj = json.loads(f.read_text(encoding="utf-8"))
-            if not latest_date:
-                latest_date = obj.get("trade_date") or f.stem
+            latest_date = obj.get("trade_date") or f.stem
             for k, v in obj.items():
                 if isinstance(v, list):
                     items = [x for x in v if isinstance(x, dict) and ("code" in x or "name" in x) and "net" in x]
