@@ -78,7 +78,7 @@ def fmt(val):
     return f"{val:+.0f}"
 
 
-def http_get_text(url, encoding="utf-8", timeout=15, referer="https://quote.eastmoney.com/"):
+def http_get_text(url, encoding="utf-8", timeout=10, referer="https://quote.eastmoney.com/"):
     headers = {
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         "Accept": "*/*",
@@ -90,7 +90,7 @@ def http_get_text(url, encoding="utf-8", timeout=15, referer="https://quote.east
         return resp.read().decode(encoding, errors="ignore")
 
 
-def http_get_json(url, timeout=15, referer="https://quote.eastmoney.com/"):
+def http_get_json(url, timeout=10, referer="https://quote.eastmoney.com/"):
     return json.loads(http_get_text(url, "utf-8", timeout, referer))
 
 
@@ -112,21 +112,18 @@ def parse_sina_js(text):
         return []
 
 
-def fetch_em_clist(params, retries=2):
+def fetch_em_clist(params):
     for host in EM_HOSTS:
-        for attempt in range(retries):
-            try:
-                time.sleep(random.uniform(0.25, 0.7))
-                url = host + "/api/qt/clist/get?" + urllib.parse.urlencode(params)
-                data = http_get_json(url)
-                diff = (data.get("data") or {}).get("diff") or []
-                if isinstance(diff, dict):
-                    diff = list(diff.values())
-                if diff:
-                    return diff
-            except Exception as e:
-                print(f"东财失败 {host} 第{attempt+1}次: {e}")
-                time.sleep(0.8 * (attempt + 1))
+        try:
+            url = host + "/api/qt/clist/get?" + urllib.parse.urlencode(params)
+            data = http_get_json(url, timeout=8)
+            diff = (data.get("data") or {}).get("diff") or []
+            if isinstance(diff, dict):
+                diff = list(diff.values())
+            if diff:
+                return diff
+        except Exception as e:
+            print(f"东财失败 {host}: {e}")
     return []
 
 
@@ -142,7 +139,7 @@ def load_cfg(path, default):
     return cfg
 
 
-# ===== 板块 =====
+# ===================== 板块 =====================
 
 def fetch_boards_em(top_n, min_net):
     rows = []
@@ -174,7 +171,7 @@ def fetch_boards_sina(top_n, min_net):
     ]
     for stype, url in urls:
         try:
-            arr = parse_sina_js(http_get_text(url, "gbk", 12, "https://finance.sina.com.cn/"))
+            arr = parse_sina_js(http_get_text(url, "gbk", 10, "https://finance.sina.com.cn/"))
             for x in arr:
                 if not isinstance(x, dict):
                     continue
@@ -192,7 +189,7 @@ def fetch_boards_sina(top_n, min_net):
                     "type": stype,
                 })
         except Exception as e:
-            print("新浪板块失败:", e)
+            print(f"新浪板块[{stype}]失败:", e)
     rows.sort(key=lambda x: x["net"], reverse=True)
     return rows[:top_n]
 
@@ -208,7 +205,7 @@ def fetch_boards(top_n, min_net):
     return rows
 
 
-# ===== 个股池 =====
+# ===================== 个股 =====================
 
 def tencent_prefix(code):
     if code.startswith(("6", "9", "5")):
@@ -261,6 +258,39 @@ def fetch_stocks_em():
     return res
 
 
+def fetch_sina_flow_map():
+    mp = {}
+    for page in range(1, 6):
+        url = (
+            "http://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+            f"MoneyFlow.ssl_bkzj_ssggzj?page={page}&num=80&sort=netamount&asc=0"
+        )
+        try:
+            arr = parse_sina_js(http_get_text(url, "gbk", 10, "https://finance.sina.com.cn/"))
+            if not arr:
+                break
+            for x in arr:
+                if not isinstance(x, dict):
+                    continue
+                sym = str(x.get("symbol") or "")
+                code = sym[-6:] if len(sym) >= 6 else str(x.get("code") or "")
+                if not code:
+                    continue
+                net_wan = sf(x.get("r0_net"))
+                if net_wan == 0:
+                    net_wan = sf(x.get("netamount"))
+                ratio = sf(x.get("r0_ratio"))
+                mp[code] = {
+                    "main_net": net_wan * 10000,
+                    "main_ratio": ratio,
+                }
+        except Exception as e:
+            print(f"新浪个股资金流第{page}页失败:", e)
+            break
+    print(f"新浪个股资金流映射 {len(mp)} 只")
+    return mp
+
+
 def fetch_stocks_sina_tencent():
     raw = {}
     for page in range(1, 6):
@@ -269,7 +299,7 @@ def fetch_stocks_sina_tencent():
             f"Market_Center.getHQNodeData?page={page}&num=80&sort=amount&asc=0&node=hs_a"
         )
         try:
-            arr = parse_sina_js(http_get_text(url, "gbk", 12, "https://finance.sina.com.cn/"))
+            arr = parse_sina_js(http_get_text(url, "gbk", 10, "https://finance.sina.com.cn/"))
             if not arr:
                 break
             for x in arr:
@@ -295,12 +325,21 @@ def fetch_stocks_sina_tencent():
             print(f"新浪第{page}页失败:", e)
             break
 
+    if not raw:
+        return []
+
+    flow_map = fetch_sina_flow_map()
+    for code, item in raw.items():
+        if code in flow_map:
+            item["main_net"] = flow_map[code]["main_net"]
+            item["main_ratio"] = flow_map[code]["main_ratio"]
+
     codes = list(raw.keys())
     for i in range(0, len(codes), 60):
         batch = codes[i:i + 60]
         q = ",".join(tencent_prefix(c) for c in batch)
         try:
-            txt = http_get_text(f"https://qt.gtimg.cn/q={q}", "gbk", 12, "https://gu.qq.com/")
+            txt = http_get_text(f"https://qt.gtimg.cn/q={q}", "gbk", 10, "https://gu.qq.com/")
             for line in txt.split(";"):
                 if '="' not in line:
                     continue
@@ -319,6 +358,11 @@ def fetch_stocks_sina_tencent():
                         raw[code]["amount"] = sf(parts[37]) * 10000
         except Exception as e:
             print("腾讯行情失败:", e)
+
+    for item in raw.values():
+        if item["main_ratio"] == 0 and item["amount"] > 0 and item["main_net"] != 0:
+            item["main_ratio"] = item["main_net"] / item["amount"] * 100
+
     return list(raw.values())
 
 
@@ -330,11 +374,12 @@ def fetch_stocks():
         return stocks
     print("个股：东财异常，切新浪+腾讯兜底")
     stocks = fetch_stocks_sina_tencent()
-    print(f"个股：新浪+腾讯获取 {len(stocks)} 只")
+    valid_flow = sum(1 for x in stocks if abs(x["main_net"]) > 0)
+    print(f"个股：新浪+腾讯获取 {len(stocks)} 只，主力非零 {valid_flow} 只")
     return stocks
 
 
-# ===== K线（带缓存，只查一次） =====
+# ===================== K线 =====================
 
 def secid_of(code):
     return ("1." if code.startswith(("6", "9", "5")) else "0.") + code
@@ -347,7 +392,7 @@ def fetch_kline_em(code, days=75):
         "&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57"
     )
     try:
-        data = http_get_json(url, timeout=10)
+        data = http_get_json(url, timeout=8)
         rows = []
         for k in (data.get("data") or {}).get("klines") or []:
             p = str(k).split(",")
@@ -366,7 +411,7 @@ def fetch_kline_tx(code, days=75):
     symbol = tencent_prefix(code)
     url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={symbol},day,,,{days},qfq"
     try:
-        data = http_get_json(url, timeout=10, referer="https://gu.qq.com/")
+        data = http_get_json(url, timeout=8, referer="https://gu.qq.com/")
         node = (data.get("data") or {}).get(symbol) or {}
         arr = node.get("qfqday") or node.get("day") or []
         rows = []
@@ -389,11 +434,11 @@ def fetch_kline(code, days=75):
     if len(rows) < 30:
         rows = fetch_kline_tx(code, days)
     KLINE_CACHE[code] = rows
-    time.sleep(0.08)
+    time.sleep(0.05)
     return rows
 
 
-# ===== 形态 =====
+# ===================== 形态 =====================
 
 def check_ma(klines):
     closes = [x["close"] for x in klines]
@@ -463,7 +508,7 @@ def check_breakout(klines, cfg):
     }
 
 
-# ===== AI 与飞书 =====
+# ===================== AI 与飞书 =====================
 
 def call_ai(api_key, prompt, style):
     url = "https://api.deepseek.com/chat/completions"
@@ -532,7 +577,7 @@ def send_feishu(webhook, secret, title, text, template="indigo"):
         print("飞书发送:", resp.status, resp.read().decode("utf-8", errors="ignore"))
 
 
-# ===== 主流程：抓一次，发两个机器人 =====
+# ===================== 主流程 =====================
 
 def main():
     api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
@@ -550,12 +595,8 @@ def main():
     cfg_full = load_cfg(FULL_CFG_PATH, DEFAULT_FULL)
     cfg_break = load_cfg(BREAK_CFG_PATH, DEFAULT_BREAK)
 
-    # 1. 板块只抓一次（取两套配置里较大的 top_n 和较小的门槛）
     top_n = max(int(cfg_full.get("top_boards", 5)), int(cfg_break.get("top_boards", 5)))
-    min_board_net = min(
-        float(cfg_full.get("min_board_net_inflow", 10000000)),
-        10000000.0,
-    )
+    min_board_net = min(float(cfg_full.get("min_board_net_inflow", 10000000)), 10000000.0)
     boards = fetch_boards(top_n, min_board_net)
     hot_names = {b["name"] for b in boards}
     board_lines = [
@@ -563,12 +604,10 @@ def main():
         for i, b in enumerate(boards, 1)
     ]
 
-    # 2. 个股池只抓一次
     stocks = fetch_stocks()
     if not stocks:
         raise SystemExit("所有数据源均未拿到个股数据")
 
-    # 3. 全市场复盘候选
     f_cap_min, f_cap_max = cfg_full.get("float_cap_range") or cfg_full.get("market_cap_range", [20, 500])
     f_pmin, f_pmax = cfg_full.get("pct_chg_range", [-3, 10])
     f_tmin, f_tmax = cfg_full.get("turnover_range", [1, 25])
@@ -607,7 +646,6 @@ def main():
     ]
     print(f"全市场初筛 {len(full_cands)} 只")
 
-    # 4. 横盘启动候选（K线用缓存）
     b_cap_min, b_cap_max = cfg_break.get("float_cap_range", [20, 500])
     b_pmin, b_pmax = cfg_break.get("pct_chg_range", [1.0, 9.5])
     b_tmin, b_tmax = cfg_break.get("turnover_range", [1.0, 25])
@@ -656,7 +694,6 @@ def main():
             f"今日放量{p['vol_expand']:.2f}倍突破上沿"
         )
 
-    # 5. 两次 AI + 两次推送
     bj_now = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
 
     prompt_full = (
