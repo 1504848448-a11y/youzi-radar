@@ -2,7 +2,6 @@ import os
 import re
 import json
 import time
-import random
 import hmac
 import hashlib
 import base64
@@ -38,23 +37,31 @@ FULL_DEFAULT = {
 
 FUNNEL_DEFAULT = {
     "float_cap_range": [20, 500],
-    "prior_rise_min": 0.10,
+    "prior_rise_min": 0.08,
     "prior_drop_ratio_max": 0.55,
     "flat_days_default": 15,
     "flat_amp_max": 0.15,
-    "vol_shrink_ratio_max": 0.60,
+    "vol_shrink_ratio_max": 0.65,
     "ma_spread_max": 0.05,
     "bias_ma60_max": 0.28,
-    "a_pct_range": [-2.0, 5.0],
+    "a_pct_range": [-2.0, 4.5],
     "a_turnover_range": [1.5, 15.0],
-    "a_vr_range": [0.7, 2.0],
-    "a_main_ratio_min": 1.0,
-    "b_breakout_lookback_days": 5,
-    "b_support_tolerance": 0.97,
-    "b_pullback_vol_ratio": 0.85,
+    "a_vr_range": [0.6, 2.2],
+    "a_main_ratio_min": 0.5,
+    "b_pullback_pct_range": [-3.0, 4.5],
+    "b_pullback_turnover_range": [0.8, 15.0],
+    "b_pullback_vr_range": [0.35, 1.8],
+    "b_pullback_main_ratio_min": -1.5,
+    "b_breakout_lookback_days": 8,
+    "b_support_tolerance": 0.96,
+    "b_pullback_vol_ratio": 0.88,
+    "new_breakout_pct_range": [1.5, 5.0],
+    "new_breakout_turnover_range": [2.0, 12.0],
+    "new_breakout_vr_range": [1.1, 2.2],
+    "new_breakout_main_ratio_min": 1.5,
     "max_a_days": 15,
     "max_b_days": 8,
-    "max_kline_check": 80,
+    "max_kline_check": 140,
     "a_list_size": 12,
     "b_list_size": 8,
     "removed_list_size": 8,
@@ -228,7 +235,7 @@ def stocks_em():
     pool = {}
     fs = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23"
     fields = "f12,f14,f2,f3,f6,f8,f10,f20,f21,f62,f100,f184"
-    for pn in range(1, 4):
+    for pn in range(1, 5):
         params = {
             "pn": pn, "pz": 200, "po": 1, "np": 1, "fltt": 2, "invt": 2,
             "ut": UT, "fid": "f6", "fs": fs, "fields": fields,
@@ -421,21 +428,27 @@ def fetch_kline(code):
     if len(rows) < 80:
         rows = kline_tx(code)
     KLINE_CACHE[code] = rows
-    time.sleep(0.08)
+    time.sleep(0.06)
     return rows
 
 
 # ================= 漏斗形态 =================
 
-def analyze_funnel(klines, cfg):
+def analyze_funnel(klines, meta, cfg):
+    """
+    返回 (in_a, in_b, is_new_breakout, weak, info)
+    in_a: 洗盘末端观察，或刚突破等回踩
+    in_b: 突破后缩量回踩确认
+    """
     if len(klines) < 80:
-        return False, False, {}
+        return False, False, False, False, {}
+
     today, prev = klines[-1], klines[-2]
     flat_days = int(cfg.get("flat_days_default", 15))
     flat = klines[-(flat_days + 1):-1]
     hist = klines[-80:-(flat_days + 1)]
     if len(flat) < 5 or len(hist) < 12:
-        return False, False, {}
+        return False, False, False, False, {}
 
     flat_high = max(x["high"] for x in flat)
     flat_low = min(x["low"] for x in flat)
@@ -460,60 +473,139 @@ def analyze_funnel(klines, cfg):
 
     rng = today["high"] - today["low"]
     close_pos = (today["close"] - today["low"]) / rng if rng > 0 else 0.5
-    pct = (today["close"] - prev["close"]) / prev["close"] * 100 if prev["close"] else 0
+    k_pct = (today["close"] - prev["close"]) / prev["close"] * 100 if prev["close"] else 0
+    pct = meta.get("pct", k_pct) if meta else k_pct
+    turnover = meta.get("turnover", 0) if meta else 0
+    vr = meta.get("vr", 0) if meta else 0
+    main_ratio = meta.get("main_ratio", 0) if meta else 0
+    main_net = meta.get("main_net", 0) if meta else 0
 
     peak_vol = max([x["vol"] for x in hist] + [x["vol"] for x in flat])
-    shrink_ok = flat_avg_vol <= peak_vol * float(cfg.get("vol_shrink_ratio_max", 0.60))
+    shrink_ok = flat_avg_vol <= peak_vol * float(cfg.get("vol_shrink_ratio_max", 0.65))
+
     base_ok = (
-        rise >= float(cfg.get("prior_rise_min", 0.10))
+        rise >= float(cfg.get("prior_rise_min", 0.08))
         and drop_ratio <= float(cfg.get("prior_drop_ratio_max", 0.55))
-        and flat_low >= early_low * 0.97
+        and flat_low >= early_low * 0.95
         and flat_amp <= float(cfg.get("flat_amp_max", 0.15))
-        and today["close"] >= ma20
-        and ma20 >= ma20_prev * 0.995
-        and close_pos >= 0.55
+        and ma20 >= ma20_prev * 0.99
         and bias60 <= float(cfg.get("bias_ma60_max", 0.28))
     )
 
     info = {
-        "flat_high": flat_high, "flat_low": flat_low,
-        "flat_amp": flat_amp, "rise": rise, "drop": drop,
-        "ma10": ma10, "ma20": ma20, "ma60": ma60,
-        "pct": pct, "close_pos": close_pos,
+        "flat_high": round(flat_high, 2),
+        "flat_low": round(flat_low, 2),
+        "flat_amp": flat_amp,
+        "rise": rise,
+        "drop": drop,
+        "ma10": round(ma10, 2),
+        "ma20": round(ma20, 2),
+        "ma60": round(ma60, 2),
+        "pct": pct,
+        "close_pos": close_pos,
         "breakout_vol_ratio": today["vol"] / flat_avg_vol if flat_avg_vol > 0 else 0,
+        "main_ratio": main_ratio,
+        "main_net": main_net,
     }
 
     if not base_ok:
-        return False, False, info
+        return False, False, False, False, info
 
-    a_ok = (
-        shrink_ok
-        and ma_spread <= float(cfg.get("ma_spread_max", 0.05))
-        and cfg.get("a_pct_range", [-2.0, 5.0])[0] <= pct <= cfg.get("a_pct_range", [-2.0, 5.0])[1]
-        and flat_high * 0.94 <= today["close"] <= flat_high * 1.04
-    )
-
+    # ---------- B池：突破后缩量回踩确认 ----------
     b_ok = False
-    lookback = int(cfg.get("b_breakout_lookback_days", 5))
+    is_new_breakout = False
+    lookback = int(cfg.get("b_breakout_lookback_days", 8))
     recent = klines[-(lookback + 1):-1]
     breakout_idx = None
     for i, k in enumerate(recent):
-        if k["high"] > flat_high * 1.02 and k["vol"] > flat_avg_vol * 1.15:
+        if k["high"] > flat_high * 1.015 and k["vol"] > flat_avg_vol * 1.15:
             breakout_idx = i
+
     if breakout_idx is not None:
-        support = max(flat_high * float(cfg.get("b_support_tolerance", 0.97)), ma10)
-        after = recent[breakout_idx + 1:]
-        if all(k["low"] >= support for k in after) and today["low"] >= support * 0.98:
-            if today["close"] > today["open"] and today["vol"] < recent[breakout_idx]["vol"] * float(cfg.get("b_pullback_vol_ratio", 0.85)):
-                b_ok = True
-                info["support"] = round(support, 2)
-                info["mode"] = "突破后缩量回踩确认"
+        b_day = recent[breakout_idx]
+        support = max(flat_high * float(cfg.get("b_support_tolerance", 0.96)), ma10 * 0.98, ma20 * 0.97)
+        after = recent[breakout_idx + 1:] + [today]
+        # 突破后所有交易日都不能有效跌破支撑
+        no_break = all(k["low"] >= support * 0.98 for k in after)
+        pmin, pmax = cfg.get("b_pullback_pct_range", [-3.0, 4.5])
+        tmin, tmax = cfg.get("b_pullback_turnover_range", [0.8, 15.0])
+        vmin, vmax = cfg.get("b_pullback_vr_range", [0.35, 1.8])
+        mmin = float(cfg.get("b_pullback_main_ratio_min", -1.5))
 
-    if a_ok:
-        info["support"] = round(max(flat_low * 0.97, ma20 * 0.98), 2)
-        info["mode"] = "洗盘末端"
-    return a_ok, b_ok, info
+        vol_shrunk = today["vol"] <= b_day["vol"] * float(cfg.get("b_pullback_vol_ratio", 0.88))
+        stable_price = today["close"] >= support * 0.99 and today["close"] >= today["low"] * 1.005
+        not_heavy_sell = main_ratio >= mmin and close_pos >= 0.30
 
+        if (
+            no_break
+            and vol_shrunk
+            and stable_price
+            and not_heavy_sell
+            and pmin <= pct <= pmax
+            and (turnover == 0 or tmin <= turnover <= tmax)
+            and (vr == 0 or vmin <= vr <= vmax)
+        ):
+            b_ok = True
+            info["support"] = round(support, 2)
+            info["mode"] = "突破后缩量回踩确认"
+
+    # ---------- 新突破当天：只放A池等回踩，不直接进B池 ----------
+    npmin, npmax = cfg.get("new_breakout_pct_range", [1.5, 5.0])
+    ntmin, ntmax = cfg.get("new_breakout_turnover_range", [2.0, 12.0])
+    nvmin, nvmax = cfg.get("new_breakout_vr_range", [1.1, 2.2])
+    nrat = float(cfg.get("new_breakout_main_ratio_min", 1.5))
+
+    if (
+        not b_ok
+        and today["close"] >= flat_high * 0.99
+        and today["close"] > today["open"]
+        and npmin <= pct <= npmax
+        and (turnover == 0 or ntmin <= turnover <= ntmax)
+        and (vr == 0 or nvmin <= vr <= nvmax)
+        and main_ratio >= nrat
+        and close_pos >= 0.60
+    ):
+        is_new_breakout = True
+        info["support"] = round(max(flat_high * 0.96, ma10), 2)
+        info["mode"] = "突破首日·等回踩确认"
+
+    # ---------- A池：洗盘末端 ----------
+    a_ok = False
+    if not b_ok and not is_new_breakout:
+        apmin, apmax = cfg.get("a_pct_range", [-2.0, 4.5])
+        atmin, atmax = cfg.get("a_turnover_range", [1.5, 15.0])
+        avmin, avmax = cfg.get("a_vr_range", [0.6, 2.2])
+        arat = float(cfg.get("a_main_ratio_min", 0.5))
+
+        if (
+            shrink_ok
+            and ma_spread <= float(cfg.get("ma_spread_max", 0.05))
+            and today["close"] >= ma20 * 0.99
+            and apmin <= pct <= apmax
+            and (turnover == 0 or atmin <= turnover <= atmax)
+            and (vr == 0 or avmin <= vr <= avmax)
+            and main_ratio >= arat
+            and flat_high * 0.92 <= today["close"] <= flat_high * 1.03
+            and close_pos >= 0.45
+        ):
+            a_ok = True
+            info["support"] = round(max(flat_low * 0.96, ma20 * 0.98), 2)
+            info["mode"] = "洗盘末端"
+
+    # ---------- 破位/走弱判定（用于移出池子） ----------
+    weak = False
+    support_ref = info.get("support") or flat_high * 0.96
+    if today["close"] < support_ref * 0.97:
+        weak = True
+    if pct <= -3.5 and today["vol"] > flat_avg_vol * 1.8:
+        weak = True
+    if main_ratio < -4.0:
+        weak = True
+
+    return (a_ok or is_new_breakout), b_ok, is_new_breakout, weak, info
+
+
+# ================= 状态 =================
 
 def load_state():
     if STATE_FILE.exists():
@@ -536,96 +628,115 @@ def save_state(state):
 
 
 def update_funnel(stocks, cfg):
-    today = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+    today_str = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
     state = load_state()
     smap = {s["code"]: s for s in stocks}
-    cap_min, cap_max = cfg.get("float_cap_range", [20, 500])
-    pmin, pmax = cfg.get("a_pct_range", [-2.0, 5.0])
-    tmin, tmax = cfg.get("a_turnover_range", [1.5, 15.0])
-    vrmin, vrmax = cfg.get("a_vr_range", [0.7, 2.0])
-    ratio_min = float(cfg.get("a_main_ratio_min", 1.0))
 
-    # 初筛需要查K线的股票
-    prelim = []
+    cap_min, cap_max = cfg.get("float_cap_range", [20, 500])
+
+    # 更宽的候选池：A池/B池分开筛选，避免漏掉缩量回踩
+    broad = []
     for s in stocks:
         if s["float_cap"] > 0 and not (cap_min <= s["float_cap"] <= cap_max):
             continue
-        if not (pmin <= s["pct"] <= pmax):
+        # 放宽到 -5% ~ +6%，允许回踩日和突破日
+        if not (-5.0 <= s["pct"] <= 6.0):
             continue
-        if not (tmin <= s["turnover"] <= tmax):
+        if s["amount"] < 8e7:  # 成交额至少8000万，保证流动性
             continue
-        if not (vrmin <= s["vr"] <= vrmax):
+        if s["main_ratio"] < -2.5:
             continue
-        if s["main_ratio"] < ratio_min:
-            continue
-        prelim.append(s)
+        broad.append(s)
 
-    # 池子里的老股票也一起检查
-    pool_codes = set(state["a_pool"].keys()) | set(state["b_pool"].keys())
-    check_codes = [s["code"] for s in prelim[:int(cfg.get("max_kline_check", 80))]]
-    for c in pool_codes:
-        if c not in check_codes:
-            check_codes.append(c)
+    # 池内股票即使今天不在活跃池，也要检查
+    existing_codes = set(state["a_pool"].keys()) | set(state["b_pool"].keys())
+    broad.sort(key=lambda x: (x["amount"], x["main_ratio"]), reverse=True)
+    check_codes = []
+    for s in broad:
+        if len(check_codes) >= int(cfg.get("max_kline_check", 140)):
+            break
+        if s["code"] not in check_codes:
+            check_codes.append(s["code"])
+    for code in existing_codes:
+        if code not in check_codes:
+            check_codes.append(code)
 
     analyses = {}
     for code in check_codes:
-        s = smap.get(code)
-        if not s:
-            # 不在今日活跃池，仍用K线检查支撑
-            s = {"code": code, "name": state["a_pool"].get(code, state["b_pool"].get(code, {})).get("name", code), "pct": 0, "turnover": 0, "vr": 0, "main_ratio": 0, "industry": ""}
+        meta = smap.get(code)
+        if meta is None:
+            # 池内股票跌出活跃榜：用占位meta，只按K线检查破位
+            name = state["a_pool"].get(code, state["b_pool"].get(code, {})).get("name", code)
+            meta = {"code": code, "name": name, "pct": 0, "turnover": 0, "vr": 0, "main_ratio": 0, "main_net": 0}
         klines = fetch_kline(code)
-        a_ok, b_ok, info = analyze_funnel(klines, cfg)
-        analyses[code] = (a_ok, b_ok, info, s)
+        analyses[code] = analyze_funnel(klines, meta, cfg)
 
     removed = []
     new_a = {}
     new_b = {}
 
-    # 处理已有A池
+    # 处理旧A池
     for code, rec in state["a_pool"].items():
-        a_ok, b_ok, info, s = analyses.get(code, (False, False, {}, smap.get(code, {})))
+        a_ok, b_ok, is_bo, weak, info = analyses.get(code, (False, False, False, False, {}))
         days = rec.get("days", 0) + 1
-        support = rec.get("support", info.get("support", 0))
-        close = fetch_kline(code)[-1]["close"] if fetch_kline(code) else 0
-        weak = close < support * 0.98 if support else False
-        if s and s.get("main_ratio", 0) < -2:
-            weak = True
-        if days > int(cfg.get("max_a_days", 15)) or weak:
-            removed.append({"code": code, "name": rec.get("name", code), "from": "A池", "reason": "跌破支撑/资金流出/超期"})
+        support = rec.get("support") or info.get("support", 0)
+        if weak or days > int(cfg.get("max_a_days", 15)):
+            removed.append({"code": code, "name": rec.get("name", code), "from": "A池", "reason": "跌破支撑/放量走弱/超期"})
+            continue
+        if b_ok:
+            new_b[code] = {
+                "name": rec.get("name", code),
+                "days": 1,
+                "support": info.get("support", support),
+                "mode": info.get("mode", "回踩确认"),
+                "entry_date": today_str,
+            }
             continue
         rec["days"] = days
+        rec["support"] = support
+        if is_bo:
+            rec["mode"] = "突破首日·等回踩确认"
+        elif info.get("mode"):
+            rec["mode"] = info.get("mode")
         new_a[code] = rec
 
-    # 处理已有B池
+    # 处理旧B池
     for code, rec in state["b_pool"].items():
-        a_ok, b_ok, info, s = analyses.get(code, (False, False, {}, smap.get(code, {})))
+        a_ok, b_ok, is_bo, weak, info = analyses.get(code, (False, False, False, False, {}))
         days = rec.get("days", 0) + 1
-        support = rec.get("support", info.get("support", 0))
-        close = fetch_kline(code)[-1]["close"] if fetch_kline(code) else 0
-        weak = close < support * 0.98 if support else False
-        if days > int(cfg.get("max_b_days", 8)) or weak:
-            removed.append({"code": code, "name": rec.get("name", code), "from": "B池", "reason": "跌破支撑/超期"})
+        support = rec.get("support") or info.get("support", 0)
+        if weak or days > int(cfg.get("max_b_days", 8)):
+            removed.append({"code": code, "name": rec.get("name", code), "from": "B池", "reason": "跌破支撑/走弱/超期"})
             continue
         rec["days"] = days
+        rec["support"] = support
+        if b_ok:
+            rec["mode"] = info.get("mode", rec.get("mode", "回踩确认"))
         new_b[code] = rec
 
-    # 新增/升级
-    for code, (a_ok, b_ok, info, s) in analyses.items():
-        if b_ok:
+    # 新增进池
+    for code, (a_ok, b_ok, is_bo, weak, info) in analyses.items():
+        if weak:
+            continue
+        s = smap.get(code, {})
+        name = s.get("name") or state["a_pool"].get(code, state["b_pool"].get(code, {})).get("name", code)
+        if b_ok and code not in new_b:
             new_a.pop(code, None)
-            if code not in new_b:
-                new_b[code] = {
-                    "name": s.get("name", code), "days": 1,
-                    "support": info.get("support", 0),
-                    "mode": info.get("mode", ""), "entry_date": today,
-                }
-        elif a_ok and code not in new_b:
-            if code not in new_a:
-                new_a[code] = {
-                    "name": s.get("name", code), "days": 1,
-                    "support": info.get("support", 0),
-                    "mode": info.get("mode", ""), "entry_date": today,
-                }
+            new_b[code] = {
+                "name": name,
+                "days": 1,
+                "support": info.get("support", 0),
+                "mode": info.get("mode", "突破后缩量回踩确认"),
+                "entry_date": today_str,
+            }
+        elif a_ok and code not in new_b and code not in new_a:
+            new_a[code] = {
+                "name": name,
+                "days": 1,
+                "support": info.get("support", 0),
+                "mode": info.get("mode", "洗盘末端"),
+                "entry_date": today_str,
+            }
 
     state["a_pool"] = new_a
     state["b_pool"] = new_b
@@ -635,7 +746,7 @@ def update_funnel(stocks, cfg):
     return state, removed
 
 
-# ================= AI/飞书 =================
+# ================= AI / 飞书 =================
 
 def call_ai(api_key, prompt, style):
     url = "https://api.deepseek.com/chat/completions"
@@ -695,14 +806,18 @@ def send_feishu(webhook, secret, title, text, template="indigo"):
         print("飞书:", resp.status, resp.read().decode("utf-8", errors="ignore"))
 
 
+# ================= 主流程 =================
+
 def main():
     api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
     if not api_key:
         raise SystemExit("缺少 DEEPSEEK_API_KEY")
+
     webhook_full = os.getenv("FEISHU_WEBHOOK_REVIEW", "").strip() or os.getenv("FEISHU_WEBHOOK_7D", "").strip()
     secret_full = os.getenv("FEISHU_SECRET_REVIEW", "").strip() or os.getenv("FEISHU_SECRET_7D", "").strip()
     webhook_funnel = os.getenv("FEISHU_WEBHOOK_BREAKOUT", "").strip() or webhook_full
     secret_funnel = os.getenv("FEISHU_SECRET_BREAKOUT", "").strip() or secret_full
+
     if not webhook_full:
         raise SystemExit("缺少 FEISHU_WEBHOOK_REVIEW")
 
@@ -721,7 +836,7 @@ def main():
     if not stocks:
         raise SystemExit("未获取到个股数据")
 
-    # 第3个：全市场复盘
+    # ===== 第3个：全市场复盘 =====
     cap_min, cap_max = cfg_full.get("float_cap_range", [20, 500])
     pmin, pmax = cfg_full.get("pct_chg_range", [-3, 10])
     tmin, tmax = cfg_full.get("turnover_range", [1, 25])
@@ -759,36 +874,42 @@ def main():
     bj_now = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
     send_feishu(webhook_full, secret_full, f"🧭 全市场复盘与次日观察池 · {bj_now}", full_text, "indigo")
 
-    # 第4个：漏斗跟踪
+    # ===== 第4个：漏斗跟踪 =====
     state, removed = update_funnel(stocks, cfg_funnel)
     a_pool, b_pool = state["a_pool"], state["b_pool"]
     smap = {s["code"]: s for s in stocks}
 
-    def render_pool(pool, limit, title, mode_label):
+    def render_pool(pool, limit, title):
         if not pool:
             return f"**{title}**\n今日无"
         items = sorted(pool.items(), key=lambda kv: (-kv[1].get("days", 0), kv[0]))[:limit]
         lines = [f"**{title}（{len(pool)}只）**"]
         for code, rec in items:
             s = smap.get(code, {})
+            pct_txt = f"{s.get('pct', 0):+.2f}%" if s else "—"
+            to_txt = f"{s.get('turnover', 0):.1f}%" if s else "—"
+            vr_txt = f"{s.get('vr', 0):.2f}" if s else "—"
+            ratio_txt = f"{s.get('main_ratio', 0):+.2f}%" if s else "—"
             lines.append(
                 f"- {rec.get('name', code)}({code})｜入池{rec.get('days', 1)}天｜"
-                f"今日{s.get('pct', 0):+.2f}% 换手{s.get('turnover', 0):.1f}% 量比{s.get('vr', 0):.2f} "
-                f"主力占比{s.get('main_ratio', 0):+.2f}%｜支撑{rec.get('support', 0)}｜{rec.get('mode', mode_label)}"
+                f"今日{pct_txt} 换手{to_txt} 量比{vr_txt} 主力占比{ratio_txt}｜"
+                f"支撑{rec.get('support', '—')}｜{rec.get('mode', '')}"
             )
         return "\n".join(lines)
 
     funnel_text = (
         f"**统计日期**：{datetime.now(timezone(timedelta(hours=8))).strftime('%Y-%m-%d')}\n"
-        "说明：A池=洗盘末端观察；B池=突破后回踩确认；跌破支撑/资金流出/超期自动移出。\n\n"
-        + render_pool(a_pool, int(cfg_funnel.get("a_list_size", 12)), "🟡 A池·洗盘末端观察", "洗盘末端")
+        "说明：A池=洗盘末端观察/突破首日等回踩；B池=突破后缩量回踩确认；跌破支撑、放量走弱、超期自动移出。\n\n"
+        + render_pool(a_pool, int(cfg_funnel.get("a_list_size", 12)), "🟡 A池·洗盘末端/等回踩")
         + "\n\n"
-        + render_pool(b_pool, int(cfg_funnel.get("b_list_size", 8)), "🟢 B池·强势回踩确认", "回踩确认")
+        + render_pool(b_pool, int(cfg_funnel.get("b_list_size", 8)), "🟢 B池·强势回踩确认")
         + "\n\n"
     )
+
     if removed:
         funnel_text += "**🔴 今日移出**\n" + "\n".join(
-            f"- {r['name']}({r['code']})｜{r['from']}｜{r['reason']}" for r in removed[:int(cfg_funnel.get("removed_list_size", 8))]
+            f"- {r['name']}({r['code']})｜{r['from']}｜{r['reason']}"
+            for r in removed[:int(cfg_funnel.get("removed_list_size", 8))]
         )
     else:
         funnel_text += "**🔴 今日移出**\n无"
