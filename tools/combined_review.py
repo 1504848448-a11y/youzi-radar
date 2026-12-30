@@ -59,6 +59,21 @@ FUNNEL_DEFAULT = {
     "new_breakout_turnover_range": [2.0, 12.0],
     "new_breakout_vr_range": [1.1, 2.2],
     "new_breakout_main_ratio_min": 1.5,
+    "creep_days": 15,
+    "creep_pct_range": [-1.5, 5.0],
+    "creep_turnover_range": [1.0, 10.0],
+    "creep_vr_range": [0.5, 2.0],
+    "creep_min_amount": 50000000,
+    "creep_main_ratio_min": 0.3,
+    "creep_min_yang_days": 7,
+    "creep_min_small_yang_days": 6,
+    "creep_total_gain_min": 0.05,
+    "creep_total_gain_max": 0.30,
+    "creep_max_drawdown": 0.10,
+    "creep_max_single_pct": 7.5,
+    "creep_bias20_max": 0.12,
+    "max_creep_check": 60,
+    "creep_list_size": 10,
     "max_a_days": 15,
     "max_b_days": 8,
     "max_kline_check": 140,
@@ -435,11 +450,6 @@ def fetch_kline(code):
 # ================= 漏斗形态 =================
 
 def analyze_funnel(klines, meta, cfg):
-    """
-    返回 (in_a, in_b, is_new_breakout, weak, info)
-    in_a: 洗盘末端观察，或刚突破等回踩
-    in_b: 突破后缩量回踩确认
-    """
     if len(klines) < 80:
         return False, False, False, False, {}
 
@@ -511,7 +521,6 @@ def analyze_funnel(klines, meta, cfg):
     if not base_ok:
         return False, False, False, False, info
 
-    # ---------- B池：突破后缩量回踩确认 ----------
     b_ok = False
     is_new_breakout = False
     lookback = int(cfg.get("b_breakout_lookback_days", 8))
@@ -525,7 +534,6 @@ def analyze_funnel(klines, meta, cfg):
         b_day = recent[breakout_idx]
         support = max(flat_high * float(cfg.get("b_support_tolerance", 0.96)), ma10 * 0.98, ma20 * 0.97)
         after = recent[breakout_idx + 1:] + [today]
-        # 突破后所有交易日都不能有效跌破支撑
         no_break = all(k["low"] >= support * 0.98 for k in after)
         pmin, pmax = cfg.get("b_pullback_pct_range", [-3.0, 4.5])
         tmin, tmax = cfg.get("b_pullback_turnover_range", [0.8, 15.0])
@@ -549,7 +557,6 @@ def analyze_funnel(klines, meta, cfg):
             info["support"] = round(support, 2)
             info["mode"] = "突破后缩量回踩确认"
 
-    # ---------- 新突破当天：只放A池等回踩，不直接进B池 ----------
     npmin, npmax = cfg.get("new_breakout_pct_range", [1.5, 5.0])
     ntmin, ntmax = cfg.get("new_breakout_turnover_range", [2.0, 12.0])
     nvmin, nvmax = cfg.get("new_breakout_vr_range", [1.1, 2.2])
@@ -569,7 +576,6 @@ def analyze_funnel(klines, meta, cfg):
         info["support"] = round(max(flat_high * 0.96, ma10), 2)
         info["mode"] = "突破首日·等回踩确认"
 
-    # ---------- A池：洗盘末端 ----------
     a_ok = False
     if not b_ok and not is_new_breakout:
         apmin, apmax = cfg.get("a_pct_range", [-2.0, 4.5])
@@ -592,7 +598,6 @@ def analyze_funnel(klines, meta, cfg):
             info["support"] = round(max(flat_low * 0.96, ma20 * 0.98), 2)
             info["mode"] = "洗盘末端"
 
-    # ---------- 破位/走弱判定（用于移出池子） ----------
     weak = False
     support_ref = info.get("support") or flat_high * 0.96
     if today["close"] < support_ref * 0.97:
@@ -603,6 +608,137 @@ def analyze_funnel(klines, meta, cfg):
         weak = True
 
     return (a_ok or is_new_breakout), b_ok, is_new_breakout, weak, info
+
+
+# ================= 碎步小阳形态 =================
+
+def analyze_creeping(klines, meta, cfg):
+    if len(klines) < 35:
+        return False, {}
+    days = int(cfg.get("creep_days", 15))
+    window = klines[-days:]
+    prev_close = klines[-(days + 1)]["close"]
+    if prev_close <= 0:
+        return False, {}
+
+    daily_pcts = []
+    yang_days = 0
+    small_yang_days = 0
+    big_drop_days = 0
+    for i, k in enumerate(window):
+        pc = window[i - 1]["close"] if i > 0 else prev_close
+        p = (k["close"] - pc) / pc * 100 if pc > 0 else 0
+        daily_pcts.append(p)
+        if k["close"] > k["open"] and p > 0:
+            yang_days += 1
+            if p <= 4.8:
+                small_yang_days += 1
+        if p < -4.5:
+            big_drop_days += 1
+
+    total_gain = (window[-1]["close"] - prev_close) / prev_close
+    max_daily_pct = max(daily_pcts) if daily_pcts else 0
+
+    peak = window[0]["high"]
+    max_dd = 0.0
+    for k in window:
+        peak = max(peak, k["high"])
+        dd = (peak - k["low"]) / peak if peak > 0 else 0
+        if dd > max_dd:
+            max_dd = dd
+
+    closes = [k["close"] for k in klines]
+    ma5 = sum(closes[-5:]) / 5
+    ma10 = sum(closes[-10:]) / 10
+    ma20 = sum(closes[-20:]) / 20
+    ma20_prev5 = sum(closes[-25:-5]) / 20
+    today = klines[-1]
+    bias20 = today["close"] / ma20 - 1 if ma20 > 0 else 9.9
+    rng = today["high"] - today["low"]
+    close_pos = (today["close"] - today["low"]) / rng if rng > 0 else 0.5
+
+    vol5 = sum(k["vol"] for k in klines[-5:]) / 5
+    vol15 = sum(k["vol"] for k in window) / len(window)
+    vol_ratio = vol5 / vol15 if vol15 > 0 else 0
+
+    if yang_days < int(cfg.get("creep_min_yang_days", 7)):
+        return False, {}
+    if small_yang_days < int(cfg.get("creep_min_small_yang_days", 6)):
+        return False, {}
+    if not (float(cfg.get("creep_total_gain_min", 0.05)) <= total_gain <= float(cfg.get("creep_total_gain_max", 0.30))):
+        return False, {}
+    if max_dd > float(cfg.get("creep_max_drawdown", 0.10)):
+        return False, {}
+    if max_daily_pct > float(cfg.get("creep_max_single_pct", 7.5)):
+        return False, {}
+    if big_drop_days > 1:
+        return False, {}
+    if ma20 <= ma20_prev5 * 1.002:
+        return False, {}
+    if not (ma5 >= ma10 * 0.99 and ma10 >= ma20 * 0.99):
+        return False, {}
+    if today["close"] < ma20:
+        return False, {}
+    if bias20 > float(cfg.get("creep_bias20_max", 0.12)):
+        return False, {}
+    if not (0.75 <= vol_ratio <= 2.2):
+        return False, {}
+    if today["close"] < today["open"] * 0.995:
+        return False, {}
+    if close_pos < 0.40:
+        return False, {}
+
+    return True, {
+        "days": days,
+        "yang_days": yang_days,
+        "small_yang_days": small_yang_days,
+        "total_gain": total_gain,
+        "max_dd": max_dd,
+        "ma20": round(ma20, 2),
+        "bias20": bias20,
+        "vol_ratio": vol_ratio,
+    }
+
+
+def screen_creeping(stocks, cfg):
+    cap_min, cap_max = cfg.get("float_cap_range", [20, 500])
+    pmin, pmax = cfg.get("creep_pct_range", [-1.5, 5.0])
+    tmin, tmax = cfg.get("creep_turnover_range", [1.0, 10.0])
+    vmin, vmax = cfg.get("creep_vr_range", [0.5, 2.0])
+    min_amt = float(cfg.get("creep_min_amount", 50000000))
+    min_ratio = float(cfg.get("creep_main_ratio_min", 0.3))
+
+    prelim = []
+    for s in stocks:
+        if s["float_cap"] > 0 and not (cap_min <= s["float_cap"] <= cap_max):
+            continue
+        if not (pmin <= s["pct"] <= pmax):
+            continue
+        if not (tmin <= s["turnover"] <= tmax):
+            continue
+        if not (vmin <= s["vr"] <= vmax):
+            continue
+        if s["amount"] < min_amt:
+            continue
+        if s["main_net"] <= 0 or s["main_ratio"] < min_ratio:
+            continue
+        prelim.append(s)
+
+    prelim.sort(key=lambda x: (x["main_ratio"], x["amount"]), reverse=True)
+    max_check = int(cfg.get("max_creep_check", 60))
+    res = []
+    for s in prelim[:max_check]:
+        klines = fetch_kline(s["code"])
+        ok, info = analyze_creeping(klines, s, cfg)
+        if ok:
+            item = dict(s)
+            item["creep_info"] = info
+            res.append(item)
+
+    res.sort(key=lambda x: (x["creep_info"]["yang_days"], x["main_ratio"], x["amount"]), reverse=True)
+    res = res[:int(cfg.get("creep_list_size", 10))]
+    print(f"碎步小阳趋势池 {len(res)} 只")
+    return res
 
 
 # ================= 状态 =================
@@ -634,21 +770,18 @@ def update_funnel(stocks, cfg):
 
     cap_min, cap_max = cfg.get("float_cap_range", [20, 500])
 
-    # 更宽的候选池：A池/B池分开筛选，避免漏掉缩量回踩
     broad = []
     for s in stocks:
         if s["float_cap"] > 0 and not (cap_min <= s["float_cap"] <= cap_max):
             continue
-        # 放宽到 -5% ~ +6%，允许回踩日和突破日
         if not (-5.0 <= s["pct"] <= 6.0):
             continue
-        if s["amount"] < 8e7:  # 成交额至少8000万，保证流动性
+        if s["amount"] < 8e7:
             continue
         if s["main_ratio"] < -2.5:
             continue
         broad.append(s)
 
-    # 池内股票即使今天不在活跃池，也要检查
     existing_codes = set(state["a_pool"].keys()) | set(state["b_pool"].keys())
     broad.sort(key=lambda x: (x["amount"], x["main_ratio"]), reverse=True)
     check_codes = []
@@ -665,7 +798,6 @@ def update_funnel(stocks, cfg):
     for code in check_codes:
         meta = smap.get(code)
         if meta is None:
-            # 池内股票跌出活跃榜：用占位meta，只按K线检查破位
             name = state["a_pool"].get(code, state["b_pool"].get(code, {})).get("name", code)
             meta = {"code": code, "name": name, "pct": 0, "turnover": 0, "vr": 0, "main_ratio": 0, "main_net": 0}
         klines = fetch_kline(code)
@@ -675,7 +807,6 @@ def update_funnel(stocks, cfg):
     new_a = {}
     new_b = {}
 
-    # 处理旧A池
     for code, rec in state["a_pool"].items():
         a_ok, b_ok, is_bo, weak, info = analyses.get(code, (False, False, False, False, {}))
         days = rec.get("days", 0) + 1
@@ -700,7 +831,6 @@ def update_funnel(stocks, cfg):
             rec["mode"] = info.get("mode")
         new_a[code] = rec
 
-    # 处理旧B池
     for code, rec in state["b_pool"].items():
         a_ok, b_ok, is_bo, weak, info = analyses.get(code, (False, False, False, False, {}))
         days = rec.get("days", 0) + 1
@@ -714,7 +844,6 @@ def update_funnel(stocks, cfg):
             rec["mode"] = info.get("mode", rec.get("mode", "回踩确认"))
         new_b[code] = rec
 
-    # 新增进池
     for code, (a_ok, b_ok, is_bo, weak, info) in analyses.items():
         if weak:
             continue
@@ -784,7 +913,7 @@ def send_feishu(webhook, secret, title, text, template="indigo"):
             cur += len(line) + 1
     if buf:
         chunks.append("\n".join(buf))
-    elements = [{"tag": "markdown", "content": c} for c in chunks[:10]]
+    elements = [{"tag": "markdown", "content": c} for c in chunks[:12]]
     elements.append({"tag": "markdown", "content": "规则初筛+AI整理，仅作复盘参考，不构成投资建议。"})
     card = {
         "config": {"wide_screen_mode": True},
@@ -874,8 +1003,10 @@ def main():
     bj_now = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
     send_feishu(webhook_full, secret_full, f"🧭 全市场复盘与次日观察池 · {bj_now}", full_text, "indigo")
 
-    # ===== 第4个：漏斗跟踪 =====
+    # ===== 第4个：漏斗跟踪 + 碎步小阳 =====
     state, removed = update_funnel(stocks, cfg_funnel)
+    creep_list = screen_creeping(stocks, cfg_funnel)
+
     a_pool, b_pool = state["a_pool"], state["b_pool"]
     smap = {s["code"]: s for s in stocks}
 
@@ -897,12 +1028,27 @@ def main():
             )
         return "\n".join(lines)
 
+    creep_lines = ["**🟢 C板块·碎步小阳趋势池（慢牛潜伏观察）**"]
+    if not creep_list:
+        creep_lines.append("今日无")
+    else:
+        for c in creep_list[:int(cfg_funnel.get("creep_list_size", 10))]:
+            ci = c["creep_info"]
+            creep_lines.append(
+                f"- {c['name']}({c['code']})｜{ci['days']}日{ci['yang_days']}阳(小阳{ci['small_yang_days']})｜"
+                f"累计{ci['total_gain']*100:+.1f}% 最大回撤{ci['max_dd']*100:.1f}%｜"
+                f"今日{c['pct']:+.2f}% 换手{c['turnover']:.1f}% 量比{c['vr']:.2f} 主力占比{c['main_ratio']:+.2f}%｜"
+                f"板块:{c['industry'] or '—'}｜MA20={ci['ma20']} 乖离{ci['bias20']*100:+.1f}%"
+            )
+
     funnel_text = (
         f"**统计日期**：{datetime.now(timezone(timedelta(hours=8))).strftime('%Y-%m-%d')}\n"
-        "说明：A池=洗盘末端观察/突破首日等回踩；B池=突破后缩量回踩确认；跌破支撑、放量走弱、超期自动移出。\n\n"
+        "说明：A池=洗盘末端/突破首日等回踩；B池=突破后缩量回踩确认；C板块=碎步小阳缓慢推升趋势池；走弱/破位/超期自动移出。\n\n"
         + render_pool(a_pool, int(cfg_funnel.get("a_list_size", 12)), "🟡 A池·洗盘末端/等回踩")
         + "\n\n"
         + render_pool(b_pool, int(cfg_funnel.get("b_list_size", 8)), "🟢 B池·强势回踩确认")
+        + "\n\n"
+        + "\n".join(creep_lines)
         + "\n\n"
     )
 
@@ -914,7 +1060,7 @@ def main():
     else:
         funnel_text += "**🔴 今日移出**\n无"
 
-    send_feishu(webhook_funnel, secret_funnel, f"🧭 洗盘末端→回踩确认漏斗 · {bj_now}", funnel_text, "turquoise")
+    send_feishu(webhook_funnel, secret_funnel, f"🧭 漏斗跟踪+碎步小阳 · {bj_now}", funnel_text, "turquoise")
 
 
 if __name__ == "__main__":
